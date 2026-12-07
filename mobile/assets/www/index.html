@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: http: https: blob:; media-src 'self' http: https: blob: data:; connect-src 'self'" />
+  <title>S.A.M.M.I.</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="top">
+    <div class="logo"></div>
+    <div class="brand">S.A.M.M.I.</div>
+    <button id="chip-conn" class="chip"><i></i><span>Not connected</span></button>
+  </header>
+
+  <!-- ===== Chat ===== -->
+  <section id="tab-chat" class="tab active">
+    <div class="core-wrap">
+      <canvas id="core"></canvas>
+      <div id="state" class="state">IDLE</div>
+    </div>
+    <div id="approval" class="approval hidden">
+      <div class="ap-title">⚠ TIER-2 APPROVAL REQUIRED</div>
+      <div id="ap-summary" class="ap-summary"></div>
+      <div class="ap-actions"><button id="ap-yes" class="btn ok">Approve</button><button id="ap-no" class="btn bad">Deny</button></div>
+    </div>
+    <ol id="log" class="log"></ol>
+    <form id="ask-form" class="ask">
+      <button type="button" id="btn-mic" class="mic" aria-label="Speak">
+        <svg viewBox="0 0 24 24"><path fill="currentColor" d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3m5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11z"/></svg>
+      </button>
+      <input id="ask" autocomplete="off" placeholder="Ask S.A.M.M.I. — English, বাংলা, Banglish" />
+      <button class="send" aria-label="Send"><svg viewBox="0 0 24 24"><path fill="currentColor" d="M2.01 21 23 12 2.01 3 2 10l15 2-15 2z"/></svg></button>
+    </form>
+  </section>
+
+  <!-- ===== PC telemetry / remote ===== -->
+  <section id="tab-pc" class="tab">
+    <div class="panel">
+      <div class="panel-head"><span>Live PC Telemetry</span><span id="pc-clock" class="dim"></span></div>
+      <div class="grid2">
+        <div class="metric"><div class="ml">CPU</div><div class="mv" id="t-cpu">–</div><div class="ms" id="t-cpu-s"></div></div>
+        <div class="metric"><div class="ml">RAM</div><div class="mv" id="t-ram">–</div><div class="ms" id="t-ram-s"></div></div>
+        <div class="metric"><div class="ml">GPU</div><div class="mv" id="t-gpu">–</div><div class="ms" id="t-gpu-s"></div></div>
+        <div class="metric"><div class="ml">GPU TEMP</div><div class="mv" id="t-gput">–</div><div class="ms" id="t-vram"></div></div>
+      </div>
+      <canvas id="spark" class="spark"></canvas>
+      <div class="ms" id="t-net"></div>
+      <div id="t-disks" class="disks"></div>
+    </div>
+    <div class="panel">
+      <div class="panel-head"><span>Remote control</span><span id="pc-mode" class="dim"></span></div>
+      <div class="quick">
+        <button data-q="What is eating my RAM?">What's eating my RAM?</button>
+        <button data-q="How is my PC doing? CPU, GPU temperature and disk space.">PC health check</button>
+        <button data-q="Clean my temp files">Clean temp files</button>
+        <button data-q="Set volume to 30">Volume 30%</button>
+        <button data-q="Mute the volume">Mute</button>
+        <button data-q="What's the weather today?">Weather</button>
+      </div>
+      <div class="row"><button id="btn-cancel" class="btn bad wide">■ Stop current action</button></div>
+      <p class="hint">Dangerous actions (delete, kill, system settings…) always pause for approval — you can approve or deny right here or on the PC.</p>
+    </div>
+  </section>
+
+  <!-- ===== Media studio ===== -->
+  <section id="tab-studio" class="tab">
+    <div class="panel">
+      <div class="panel-head"><span>Create</span><span id="studio-target" class="dim"></span></div>
+      <textarea id="m-prompt" rows="3" placeholder="Describe the image or video…"></textarea>
+      <div class="row">
+        <div class="seg" id="m-kind"><button data-v="image" class="active">Image</button><button data-v="video">Video</button></div>
+        <select id="m-aspect"><option value="1:1">1:1</option><option value="16:9">16:9</option><option value="9:16">9:16</option></select>
+        <button id="m-go" class="btn ok">Create</button>
+      </div>
+    </div>
+    <div class="panel">
+      <div class="panel-head"><span>Gallery</span><button id="m-refresh" class="link">↻ refresh</button></div>
+      <div id="gallery" class="gallery"></div>
+    </div>
+  </section>
+
+  <!-- ===== Settings ===== -->
+  <section id="tab-settings" class="tab">
+    <div class="panel">
+      <div class="panel-head"><span>Connect to your PC</span><span id="pc-status" class="dim"></span></div>
+      <label>PC address <input id="s-url" placeholder="http://192.168.1.20:47825" inputmode="url" /></label>
+      <label>Access key <input id="s-key" placeholder="from PC: Settings → Phone App" /></label>
+      <div class="row"><button id="s-test" class="btn ok wide">Save &amp; test connection</button></div>
+      <p class="hint">On the PC: Settings → Phone App → enable, then copy the address and key. Phone and PC must be on the same Wi-Fi (or use a Tailscale / Cloudflare tunnel URL).</p>
+    </div>
+    <div class="panel">
+      <div class="panel-head"><span>Standalone AI (away from PC)</span></div>
+      <label>Provider <select id="s-prov"><option value="gemini">Google Gemini</option><option value="openai">OpenAI</option></select></label>
+      <label>API key <input id="s-akey" type="password" placeholder="your own key (stored only on this phone)" /></label>
+      <label>Model <input id="s-model" placeholder="gemini-2.5-flash / gpt-4o-mini" /></label>
+      <label>When the PC is reachable
+        <select id="s-route"><option value="auto">Use the PC (fallback to standalone)</option><option value="pc">PC only</option><option value="standalone">Standalone only</option></select>
+      </label>
+    </div>
+    <div class="panel">
+      <div class="panel-head"><span>Voice</span></div>
+      <label>Speak replies <select id="s-tts"><option value="on">On</option><option value="off">Off</option></select></label>
+      <label>Voice input language <select id="s-lang"><option value="en-US">English</option><option value="bn-BD">বাংলা</option></select></label>
+      <label>Sammy's voice <select id="s-voicesrc"><option value="pc">Husky neural voice from the PC (best)</option><option value="phone">Phone voice (works offline)</option></select></label>
+      <label>Pitch <em id="s-pitch-v" class="dim"></em><input id="s-pitch" type="range" min="-25" max="15" step="1" /></label>
+      <label>Rate <em id="s-rate-v" class="dim"></em><input id="s-rate" type="range" min="-30" max="30" step="1" /></label>
+      <div class="row"><button id="s-voicetest" class="btn ok wide">▶ Test Sammy's Voice</button></div>
+      <p class="hint">The PC voice uses whatever engine the PC is set to (Kokoro offline, Microsoft neural, OpenAI or ElevenLabs). Pitch &amp; rate here tune the phone voice; the PC voice is tuned in the PC's Settings → Voice &amp; You.</p>
+    </div>
+    <p class="hint center">S.A.M.M.I. Mobile &amp; PC Remote · v1.1.0</p>
+  </section>
+
+  <nav class="bottom">
+    <button data-tab="chat" class="active"><span>◉</span>Chat</button>
+    <button data-tab="pc"><span>▤</span>PC</button>
+    <button data-tab="studio"><span>✦</span>Studio</button>
+    <button data-tab="settings"><span>⚙</span>Settings</button>
+  </nav>
+  <div id="toast" class="toast hidden"></div>
+  <script src="app.js"></script>
+</body>
+</html>

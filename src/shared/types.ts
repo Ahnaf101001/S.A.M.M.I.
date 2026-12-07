@@ -1,0 +1,130 @@
+// Shared types between the S.A.M.M.I. backend (Electron main) and the HUD renderer.
+
+export type CoreState = 'idle' | 'listening' | 'thinking' | 'tool' | 'speaking' | 'approval';
+
+export type ProviderId = 'ollama' | 'gemini' | 'openai';
+
+export type Lang = 'en' | 'bn';
+
+export interface Telemetry {
+  ts: number;
+  cpu: { load: number; temp: number | null; cores: number; model: string };
+  ram: { usedGB: number; totalGB: number; percent: number };
+  gpu: { name: string; load: number | null; vramUsedMB: number | null; vramTotalMB: number | null; temp: number | null } | null;
+  disks: { mount: string; freeGB: number; totalGB: number }[];
+  net: { rxKBps: number; txKBps: number };
+}
+
+export type LogKind = 'user' | 'assistant' | 'tool' | 'approval' | 'system' | 'error' | 'citation';
+
+export interface LogEntry {
+  id: string;
+  ts: number;
+  kind: LogKind;
+  text: string;
+  tool?: string;
+  status?: 'running' | 'ok' | 'error' | 'pending' | 'approved' | 'denied';
+  durationMs?: number;
+  citations?: { title: string; url: string }[];
+  lang?: Lang;
+  /** Media Studio card: generated image / video preview */
+  media?: MediaItem;
+}
+
+export interface MediaItem {
+  kind: 'image' | 'video';
+  file: string;        // file name inside outputs/media
+  path: string;        // absolute path on disk
+  url: string;         // sammi-media://… URL the HUD can render
+  prompt: string;
+  engine: string;      // e.g. "ComfyUI · sdxl.safetensors", "OpenAI gpt-image-1", "FFmpeg storyboard"
+  width?: number; height?: number; seconds?: number;
+}
+
+export type NetworkMode = 'offline' | 'online' | 'hybrid';
+export type ThermalMode = 'cool' | 'balanced' | 'performance';
+
+/** Renderer performance budget derived from the thermal mode. */
+export interface PerfProfile { fps: number; idleFps: number; particles: number; maxDpr: number }
+
+export interface ApprovalRequest {
+  id: string;
+  tool: string;
+  summary: string; // exact read-back of the action & target
+  args: Record<string, unknown>;
+  expiresAt: number;
+}
+
+export type TtsEngine = 'auto' | 'kokoro' | 'edge' | 'openai' | 'elevenlabs' | 'system';
+export interface VoiceSettings { pitch: number; rate: number; kokoroVoice: string; edgeVoice: string; edgeVoiceBn: string; openaiVoice: string; elevenVoiceId: string; elevenModel: string }
+
+export interface PublicSettings {
+  provider: ProviderId;
+  models: Record<ProviderId, string>;
+  availableModels: Record<ProviderId, string[]>;
+  hasKey: { gemini: boolean; openai: boolean };
+  sttProvider: 'local' | 'openai' | 'gemini';
+  ttsProvider: TtsEngine;
+  ttsVoice: string;
+  voice: VoiceSettings;
+  ttsStatus: { kokoro: 'missing' | 'off' | 'loading' | 'ready' | 'error'; openai: boolean; elevenlabs: boolean; order: string[] };
+  wakeWord: boolean;
+  pushToTalk: boolean;
+  screenVision: boolean;
+  cameraVision: boolean;
+  language: 'auto' | 'en' | 'bn';
+  hotkey: string;
+  ollamaOnline: boolean;
+  sttOnline: boolean;
+  networkMode: NetworkMode;
+  thermalMode: ThermalMode;
+  /** Provider actually used for the next chat request after applying the network mode. */
+  effectiveProvider: ProviderId | null;
+  internet: boolean;
+  perf: PerfProfile;
+  ollamaKeepAlive: string;
+  ollamaNumCtx: number;
+  gpuUnloadTempC: number;
+  mediaKeys: Record<string, boolean>;
+  media: {
+    engine: 'auto' | 'local' | 'cloud'; localImage: 'auto' | 'comfyui' | 'a1111'; comfyUrl: string; a1111Url: string;
+    cloudImage: string; cloudVideo: string; negativePrompt: string; style: string; width: number; height: number; videoSeconds: number;
+    localStatus: { comfyui: boolean; a1111: boolean; ffmpeg: boolean };
+  };
+  remote: { enabled: boolean; port: number; key: string; allowApprovals: boolean; addresses: string[] };
+  firstRunDone: boolean;
+  packaged: boolean;
+  voiceInstalled: boolean;
+  mediaDir: string;
+}
+
+export interface HudEvent {
+  type: 'state' | 'log' | 'log-update' | 'telemetry' | 'approval' | 'approval-clear' | 'speak' | 'speak-audio' | 'stop-speaking' | 'settings' | 'toast' | 'demo' | 'camera-request' | 'listen' | 'visibility' | 'media';
+  payload: unknown;
+}
+
+export interface SammiBridge {
+  onEvent(cb: (ev: HudEvent) => void): void;
+  submitText(text: string, source: 'typed' | 'voice'): Promise<void>;
+  submitAudio(wav: ArrayBuffer, mode: 'ptt' | 'wake'): Promise<{ text: string; lang: Lang; triggered: boolean }>;
+  submitVisionFrame(kind: 'camera', dataUrl: string): Promise<void>;
+  resolveApproval(id: string, approved: boolean): Promise<void>;
+  cancel(): Promise<void>;
+  getSettings(): Promise<PublicSettings>;
+  updateSettings(patch: Record<string, unknown>): Promise<PublicSettings>;
+  setApiKey(provider: string, key: string): Promise<PublicSettings>;
+  openMedia(file: string, reveal: boolean): Promise<void>;
+  completeFirstRun(patch: Record<string, unknown>): Promise<PublicSettings>;
+  regenerateRemoteKey(): Promise<PublicSettings>;
+  installVoice(): Promise<{ ok: boolean; message: string }>;
+  openExternal(url: string): Promise<void>;
+  unloadModels(): Promise<string[]>;
+  openMediaFolder(): Promise<void>;
+  previewVoice(lang?: 'en' | 'bn'): Promise<{ engine: string }>;
+  installKokoro(): Promise<{ ok: boolean; message: string }>;
+  refreshModels(): Promise<PublicSettings>;
+  hide(): void;
+  shutdown(): void;
+  speakingDone(): void;
+  rendererReady(): void;
+}

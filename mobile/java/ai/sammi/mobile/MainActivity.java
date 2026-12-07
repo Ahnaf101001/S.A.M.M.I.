@@ -1,0 +1,242 @@
+package ai.sammi.mobile;
+
+import android.app.Activity;
+import android.content.ActivityNotFoundException;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.graphics.Color;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
+import android.speech.RecognizerIntent;
+import android.speech.tts.TextToSpeech;
+import android.speech.tts.Voice;
+import android.webkit.JavascriptInterface;
+import android.webkit.WebChromeClient;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.Toast;
+
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.util.ArrayList;
+import java.util.Iterator;
+import java.util.Locale;
+import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+/**
+ * S.A.M.M.I. Mobile & PC Remote.
+ * A WebView hosts the HUD-style UI (assets/www); this activity provides the native bridge:
+ * HTTP (no CORS / cleartext limits), Android speech recognition, text-to-speech, preferences and vibration.
+ */
+public class MainActivity extends Activity {
+    private static final int REQ_SPEECH = 42;
+    private WebView web;
+    private TextToSpeech tts;
+    private boolean ttsReady = false;
+    private SharedPreferences prefs;
+    private final ExecutorService pool = Executors.newFixedThreadPool(4);
+
+    @Override
+    protected void onCreate(Bundle state) {
+        super.onCreate(state);
+        getWindow().setStatusBarColor(Color.parseColor("#030812"));
+        getWindow().setNavigationBarColor(Color.parseColor("#040a15"));
+        prefs = getSharedPreferences("sammi", MODE_PRIVATE);
+
+        web = new WebView(this);
+        web.setBackgroundColor(Color.parseColor("#030812"));
+        WebSettings s = web.getSettings();
+        s.setJavaScriptEnabled(true);
+        s.setDomStorageEnabled(true);
+        s.setMediaPlaybackRequiresUserGesture(false);
+        s.setAllowFileAccess(true);
+        s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+        web.addJavascriptInterface(new Bridge(), "Native");
+        web.setWebChromeClient(new WebChromeClient());
+        web.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {
+                Uri u = req.getUrl();
+                if ("file".equals(u.getScheme())) return false;
+                openExternal(u.toString());
+                return true;
+            }
+        });
+        setContentView(web);
+        web.loadUrl("file:///android_asset/www/index.html");
+
+        tts = new TextToSpeech(this, status -> ttsReady = status == TextToSpeech.SUCCESS);
+    }
+
+    private void js(final String code) {
+        runOnUiThread(() -> { if (web != null) web.evaluateJavascript(code, null); });
+    }
+
+    private void openExternal(String url) {
+        try { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url))); } catch (Exception ignored) { }
+    }
+
+    private float prefFloat(String key, float def) {
+        try { String s = prefs.getString(key, ""); return s.isEmpty() ? def : Float.parseFloat(s); } catch (Exception e) { return def; }
+    }
+
+    /** Prefer an offline female voice for the locale (Google TTS ids such as en-us-x-sfg / tpf / iob are female). */
+    private Voice pickFemaleVoice(Locale loc) {
+        try {
+            Set<Voice> voices = tts.getVoices();
+            if (voices == null) return null;
+            Voice best = null; int bestScore = -1;
+            for (Voice v : voices) {
+                if (v.getLocale() == null || !v.getLocale().getLanguage().equals(loc.getLanguage())) continue;
+                String n = v.getName().toLowerCase(Locale.ROOT);
+                int score = 0;
+                if (n.contains("female") || n.matches(".*x-(sfg|tpf|tpc|iob|iog|cxx|gba|gbc|fma).*")) score += 4;
+                if (n.contains("male") && !n.contains("female")) score -= 4;
+                if (!v.isNetworkConnectionRequired()) score += 2;
+                if (loc.getCountry().equals(v.getLocale().getCountry())) score += 1;
+                if (v.getQuality() >= Voice.QUALITY_HIGH) score += 1;
+                if (score > bestScore) { bestScore = score; best = v; }
+            }
+            return best;
+        } catch (Exception e) { return null; }
+    }
+
+    private static String readAll(InputStream in) throws java.io.IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buf = new byte[16384];
+        int n;
+        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+        in.close();
+        return out.toString("UTF-8");
+    }
+
+    /** Methods callable from JavaScript as window.Native.* */
+    public class Bridge {
+        @JavascriptInterface
+        public void http(final String id, final String method, final String url, final String headersJson, final String body, final int timeoutMs) {
+            pool.execute(() -> {
+                int status = 0;
+                String text;
+                HttpURLConnection c = null;
+                try {
+                    c = (HttpURLConnection) new URL(url).openConnection();
+                    c.setRequestMethod(method);
+                    c.setConnectTimeout(Math.min(timeoutMs, 10000));
+                    c.setReadTimeout(Math.max(timeoutMs, 1000));
+                    JSONObject h = new JSONObject(headersJson == null || headersJson.isEmpty() ? "{}" : headersJson);
+                    Iterator<String> keys = h.keys();
+                    while (keys.hasNext()) { String k = keys.next(); c.setRequestProperty(k, h.getString(k)); }
+                    if (body != null && !body.isEmpty() && !"GET".equals(method)) {
+                        byte[] bytes = body.getBytes("UTF-8");
+                        c.setDoOutput(true);
+                        c.setFixedLengthStreamingMode(bytes.length);
+                        try (OutputStream o = c.getOutputStream()) { o.write(bytes); }
+                    }
+                    status = c.getResponseCode();
+                    InputStream in = status >= 400 ? c.getErrorStream() : c.getInputStream();
+                    text = in == null ? "" : readAll(in);
+                } catch (Exception e) {
+                    status = 0;
+                    text = String.valueOf(e.getMessage());
+                } finally {
+                    if (c != null) c.disconnect();
+                }
+                js("window.__nativeHttp(" + JSONObject.quote(id) + "," + status + "," + JSONObject.quote(text) + ")");
+            });
+        }
+
+        @JavascriptInterface
+        public void speak(String text, String lang) {
+            if (!ttsReady || text == null) return;
+            Locale loc = "bn".equals(lang) ? new Locale("bn", "BD") : Locale.US;
+            tts.setLanguage(loc);
+            Voice v = pickFemaleVoice(loc);
+            if (v != null) tts.setVoice(v);
+            // Sammy: lower, huskier, unhurried (defaults pitch -10 %, rate -8 %; tunable in the app's Settings)
+            float pitch = prefFloat("ttsPitch", -10f), rate = prefFloat("ttsRate", -8f);
+            tts.setPitch(Math.max(0.5f, 1f + pitch / 100f * 1.2f));
+            tts.setSpeechRate(Math.max(0.5f, 1f + rate / 100f));
+            tts.speak(text, TextToSpeech.QUEUE_ADD, null, "sammi-" + System.nanoTime());
+        }
+
+        @JavascriptInterface
+        public void stopSpeak() { if (tts != null) tts.stop(); }
+
+        @JavascriptInterface
+        public void listen(final String lang) {
+            runOnUiThread(() -> {
+                Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+                i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+                i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang == null || lang.isEmpty() ? "en-US" : lang);
+                i.putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak to S.A.M.M.I.");
+                try { startActivityForResult(i, REQ_SPEECH); }
+                catch (ActivityNotFoundException e) {
+                    Toast.makeText(MainActivity.this, "No speech recogniser installed (install the Google app).", Toast.LENGTH_LONG).show();
+                    js("window.__nativeListen('')");
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public String getPref(String key) { return prefs.getString(key, ""); }
+
+        @JavascriptInterface
+        public void setPref(String key, String value) { prefs.edit().putString(key, value).apply(); }
+
+        @JavascriptInterface
+        public void openUrl(String url) { openExternal(url); }
+
+        @JavascriptInterface
+        public void vibrate(int ms) {
+            Vibrator v = (Vibrator) getSystemService(VIBRATOR_SERVICE);
+            if (v == null) return;
+            if (Build.VERSION.SDK_INT >= 26) v.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE));
+            else v.vibrate(ms);
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQ_SPEECH) return;
+        String text = "";
+        if (resultCode == RESULT_OK && data != null) {
+            ArrayList<String> r = data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
+            if (r != null && !r.isEmpty()) text = r.get(0);
+        }
+        js("window.__nativeListen(" + JSONObject.quote(text) + ")");
+    }
+
+    @Override
+    public void onBackPressed() {
+        web.evaluateJavascript("window.__back ? window.__back() : false", value -> {
+            if (!"true".equals(value)) MainActivity.super.onBackPressed();
+        });
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        js("window.__resume && window.__resume()");
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (tts != null) tts.shutdown();
+        pool.shutdownNow();
+        if (web != null) web.destroy();
+        super.onDestroy();
+    }
+}

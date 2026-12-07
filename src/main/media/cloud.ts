@@ -1,0 +1,188 @@
+// Online media engines. Keys come from .env / HUD Settings → Media. Each function returns raw bytes.
+import type { ImageRequest, VideoRequest, MediaResult, Aspect } from './common';
+import { download, poll, extFromMime } from './common';
+import { getKey, KeyName } from '../config';
+
+export type CloudImage = 'openai' | 'gemini' | 'stability' | 'fal' | 'replicate' | 'luma';
+export type CloudVideo = 'gemini' | 'fal' | 'replicate' | 'luma' | 'runway';
+
+const need = (k: KeyName, label: string) => { const v = getKey(k); if (!v) throw new Error(`${label} API key missing — add ${k} in Settings → Media (or .env).`); return v; };
+interface Opts { model: string; signal?: AbortSignal; onTick?: (s: number) => void }
+
+async function jsonOrThrow(r: Response, label: string) {
+  const text = await r.text();
+  let j: any; try { j = JSON.parse(text); } catch { j = { raw: text }; }
+  if (!r.ok) throw new Error(`${label} error ${r.status}: ${String(j?.error?.message ?? j?.message ?? j?.detail ?? j?.error ?? j?.raw ?? text).slice(0, 300)}`);
+  return j;
+}
+
+const openaiSize = (a: Aspect) => (a === '16:9' || a === '4:3' ? '1536x1024' : a === '9:16' || a === '3:4' ? '1024x1536' : '1024x1024');
+const falImageSize = (a: Aspect) => ({ '1:1': 'square_hd', '16:9': 'landscape_16_9', '9:16': 'portrait_16_9', '4:3': 'landscape_4_3', '3:4': 'portrait_4_3' } as const)[a];
+
+// ================================================================== images
+export async function cloudImage(p: CloudImage, r: ImageRequest, o: Opts): Promise<MediaResult> {
+  switch (p) {
+    case 'openai': {
+      const key = need('OPENAI_API_KEY', 'OpenAI');
+      const body: any = { model: o.model, prompt: r.negative ? `${r.prompt}\nAvoid: ${r.negative}` : r.prompt, n: 1, size: openaiSize(r.aspect) };
+      if (/dall-e/.test(o.model)) { body.response_format = 'b64_json'; body.size = r.aspect === '16:9' ? '1792x1024' : r.aspect === '9:16' ? '1024x1792' : '1024x1024'; }
+      const j = await jsonOrThrow(await fetch('https://api.openai.com/v1/images/generations', { method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: o.signal }), 'OpenAI Images');
+      const d = j.data?.[0];
+      if (d?.b64_json) return { buf: Buffer.from(d.b64_json, 'base64'), ext: 'png', engine: `OpenAI ${o.model}` };
+      if (d?.url) { const x = await download(d.url, {}, o.signal); return { buf: x.buf, ext: extFromMime(x.mime, 'png'), engine: `OpenAI ${o.model}` }; }
+      throw new Error('OpenAI returned no image');
+    }
+    case 'gemini': {
+      const key = need('GEMINI_API_KEY', 'Gemini');
+      const base = `https://generativelanguage.googleapis.com/v1beta/models/${o.model}`;
+      if (/^imagen/i.test(o.model)) {
+        const j = await jsonOrThrow(await fetch(`${base}:predict`, { method: 'POST', headers: { 'x-goog-api-key': key, 'Content-Type': 'application/json' }, body: JSON.stringify({ instances: [{ prompt: r.prompt }], parameters: { sampleCount: 1, aspectRatio: r.aspect } }), signal: o.signal }), 'Gemini Imagen');
+        const b64 = j.predictions?.[0]?.bytesBase64Encoded;
+        if (!b64) throw new Error('Imagen returned no image (the prompt may have been blocked by Google).');
+        return { buf: Buffer.from(b64, 'base64'), ext: extFromMime(j.predictions[0].mimeType ?? null, 'png'), engine: `Google ${o.model}` };
+      }
+      // Gemini native image models (e.g. gemini-2.5-flash-image)
+      const j = await jsonOrThrow(await fetch(`${base}:generateContent`, { method: 'POST', headers: { 'x-goog-api-key': key, 'Content-Type': 'application/json' }, body: JSON.stringify({ contents: [{ parts: [{ text: `Generate an image (${r.aspect}): ${r.prompt}${r.negative ? `. Avoid: ${r.negative}` : ''}` }] }], generationConfig: { responseModalities: ['TEXT', 'IMAGE'] } }), signal: o.signal }), 'Gemini');
+      const part = (j.candidates?.[0]?.content?.parts ?? []).find((x: any) => x.inlineData?.data || x.inline_data?.data);
+      const inl = part?.inlineData ?? part?.inline_data;
+      if (!inl) throw new Error('Gemini returned no image.');
+      return { buf: Buffer.from(inl.data, 'base64'), ext: extFromMime(inl.mimeType ?? inl.mime_type ?? null, 'png'), engine: `Google ${o.model}` };
+    }
+    case 'stability': {
+      const key = need('STABILITY_API_KEY', 'Stability');
+      const form = new FormData();
+      form.append('prompt', r.prompt);
+      if (r.negative) form.append('negative_prompt', r.negative);
+      form.append('aspect_ratio', r.aspect);
+      form.append('output_format', 'png');
+      if (r.seed >= 0) form.append('seed', String(r.seed % 4294967294));
+      const ep = o.model === 'ultra' ? 'ultra' : o.model.startsWith('sd3') ? 'sd3' : 'core';
+      if (ep === 'sd3') form.append('model', o.model);
+      const res = await fetch(`https://api.stability.ai/v2beta/stable-image/generate/${ep}`, { method: 'POST', headers: { Authorization: `Bearer ${key}`, Accept: 'image/*' }, body: form, signal: o.signal });
+      if (!res.ok) throw new Error(`Stability error ${res.status}: ${(await res.text()).slice(0, 300)}`);
+      return { buf: Buffer.from(await res.arrayBuffer()), ext: 'png', engine: `Stability ${o.model}` };
+    }
+    case 'fal': {
+      const out = await falRun(o.model, { prompt: r.prompt, negative_prompt: r.negative || undefined, image_size: falImageSize(r.aspect), num_images: 1, seed: r.seed >= 0 ? r.seed : undefined }, o);
+      const url = out.images?.[0]?.url ?? out.image?.url;
+      if (!url) throw new Error('fal returned no image');
+      const x = await download(url, {}, o.signal);
+      return { buf: x.buf, ext: extFromMime(x.mime, 'png'), engine: `fal ${o.model}` };
+    }
+    case 'replicate': {
+      const url = await replicateRun(o.model, { prompt: r.prompt, aspect_ratio: r.aspect, output_format: 'png', negative_prompt: r.negative || undefined }, o);
+      const x = await download(url, {}, o.signal);
+      return { buf: x.buf, ext: extFromMime(x.mime, 'png'), engine: `Replicate ${o.model}` };
+    }
+    case 'luma': {
+      const g = await lumaRun('/generations/image', { prompt: r.prompt, model: o.model, aspect_ratio: r.aspect }, o, 5 * 60_000);
+      const x = await download(g.assets?.image, {}, o.signal);
+      return { buf: x.buf, ext: extFromMime(x.mime, 'jpg'), engine: `Luma ${o.model}` };
+    }
+  }
+}
+
+// ================================================================== video
+export async function cloudVideo(p: CloudVideo, r: VideoRequest, o: Opts & { firstFrame?: () => Promise<string> }): Promise<MediaResult> {
+  switch (p) {
+    case 'gemini': {
+      const key = need('GEMINI_API_KEY', 'Gemini');
+      const start = await jsonOrThrow(await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${o.model}:predictLongRunning`, {
+        method: 'POST', headers: { 'x-goog-api-key': key, 'Content-Type': 'application/json' }, signal: o.signal,
+        body: JSON.stringify({ instances: [{ prompt: r.prompt }], parameters: { aspectRatio: r.aspect === '9:16' ? '9:16' : '16:9', ...(r.negative ? { negativePrompt: r.negative } : {}) } }),
+      }), 'Google Veo');
+      const op = await poll(async () => {
+        const j = await jsonOrThrow(await fetch(`https://generativelanguage.googleapis.com/v1beta/${start.name}`, { headers: { 'x-goog-api-key': key }, signal: o.signal }), 'Google Veo');
+        if (j.error) throw new Error('Veo: ' + (j.error.message ?? JSON.stringify(j.error)));
+        return j.done ? j : undefined;
+      }, { everyMs: 8000, timeoutMs: 15 * 60_000, signal: o.signal, onTick: o.onTick });
+      const uri = op.response?.generateVideoResponse?.generatedSamples?.[0]?.video?.uri ?? op.response?.generatedVideos?.[0]?.video?.uri;
+      if (!uri) throw new Error('Veo finished without a video (the prompt may have been blocked by Google).');
+      const x = await download(uri, { 'x-goog-api-key': key }, o.signal);
+      return { buf: x.buf, ext: 'mp4', engine: `Google ${o.model}`, seconds: 8 };
+    }
+    case 'fal': {
+      const out = await falRun(o.model, { prompt: r.prompt, negative_prompt: r.negative || undefined, aspect_ratio: r.aspect, duration: r.seconds, seed: r.seed >= 0 ? r.seed : undefined }, { ...o }, 20 * 60_000);
+      const url = out.video?.url ?? out.videos?.[0]?.url;
+      if (!url) throw new Error('fal returned no video');
+      const x = await download(url, {}, o.signal);
+      return { buf: x.buf, ext: extFromMime(x.mime, 'mp4'), engine: `fal ${o.model}`, seconds: r.seconds };
+    }
+    case 'replicate': {
+      const url = await replicateRun(o.model, { prompt: r.prompt, aspect_ratio: r.aspect, duration: r.seconds, negative_prompt: r.negative || undefined }, o, 20 * 60_000);
+      const x = await download(url, {}, o.signal);
+      return { buf: x.buf, ext: extFromMime(x.mime, 'mp4'), engine: `Replicate ${o.model}`, seconds: r.seconds };
+    }
+    case 'luma': {
+      const g = await lumaRun('/generations', { prompt: r.prompt, model: o.model, aspect_ratio: r.aspect, duration: r.seconds > 6 ? '9s' : '5s' }, o, 20 * 60_000);
+      const x = await download(g.assets?.video, {}, o.signal);
+      return { buf: x.buf, ext: 'mp4', engine: `Luma ${o.model}`, seconds: r.seconds > 6 ? 9 : 5 };
+    }
+    case 'runway': {
+      const key = need('RUNWAYML_API_SECRET', 'Runway');
+      if (!o.firstFrame) throw new Error('Runway needs a first frame');
+      const promptImage = await o.firstFrame(); // Runway animates an image: we generate the first frame, then animate it
+      const ratio = r.aspect === '9:16' || r.aspect === '3:4' ? '720:1280' : '1280:720';
+      const headers = { Authorization: `Bearer ${key}`, 'X-Runway-Version': '2024-11-06', 'Content-Type': 'application/json' };
+      const task = await jsonOrThrow(await fetch('https://api.dev.runwayml.com/v1/image_to_video', { method: 'POST', headers, signal: o.signal, body: JSON.stringify({ model: o.model, promptImage, promptText: r.prompt.slice(0, 1000), ratio, duration: r.seconds > 6 ? 10 : 5 }) }), 'Runway');
+      const done = await poll(async () => {
+        const j = await jsonOrThrow(await fetch(`https://api.dev.runwayml.com/v1/tasks/${task.id}`, { headers, signal: o.signal }), 'Runway');
+        if (j.status === 'FAILED' || j.status === 'CANCELLED') throw new Error('Runway task ' + j.status + ': ' + (j.failure ?? ''));
+        return j.status === 'SUCCEEDED' ? j : undefined;
+      }, { everyMs: 5000, timeoutMs: 15 * 60_000, signal: o.signal, onTick: o.onTick });
+      const x = await download(done.output?.[0], {}, o.signal);
+      return { buf: x.buf, ext: 'mp4', engine: `Runway ${o.model}`, seconds: r.seconds > 6 ? 10 : 5 };
+    }
+  }
+}
+
+// ================================================================== provider plumbing
+async function falRun(model: string, input: Record<string, unknown>, o: Opts, timeoutMs = 5 * 60_000): Promise<any> {
+  const key = need('FAL_KEY', 'fal');
+  const headers = { Authorization: `Key ${key}`, 'Content-Type': 'application/json' };
+  const clean = Object.fromEntries(Object.entries(input).filter(([, v]) => v !== undefined));
+  const q = await jsonOrThrow(await fetch(`https://queue.fal.run/${model}`, { method: 'POST', headers, body: JSON.stringify(clean), signal: o.signal }), 'fal');
+  const statusUrl = q.status_url ?? `https://queue.fal.run/${model}/requests/${q.request_id}/status`;
+  const responseUrl = q.response_url ?? `https://queue.fal.run/${model}/requests/${q.request_id}`;
+  await poll(async () => {
+    const s = await jsonOrThrow(await fetch(statusUrl, { headers, signal: o.signal }), 'fal');
+    if (s.status === 'ERROR' || s.error) throw new Error('fal: ' + (s.error ?? 'job failed'));
+    return s.status === 'COMPLETED' ? true : undefined;
+  }, { everyMs: 2000, timeoutMs, signal: o.signal, onTick: o.onTick });
+  return jsonOrThrow(await fetch(responseUrl, { headers, signal: o.signal }), 'fal');
+}
+
+async function replicateRun(model: string, input: Record<string, unknown>, o: Opts, timeoutMs = 5 * 60_000): Promise<string> {
+  const key = need('REPLICATE_API_TOKEN', 'Replicate');
+  const headers = { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json', Prefer: 'wait=55' };
+  const clean = Object.fromEntries(Object.entries(input).filter(([, v]) => v !== undefined));
+  const url = model.includes(':') ? 'https://api.replicate.com/v1/predictions' : `https://api.replicate.com/v1/models/${model}/predictions`;
+  const body = model.includes(':') ? { version: model.split(':')[1], input: clean } : { input: clean };
+  let p = await jsonOrThrow(await fetch(url, { method: 'POST', headers, body: JSON.stringify(body), signal: o.signal }), 'Replicate');
+  if (p.status !== 'succeeded') {
+    p = await poll(async () => {
+      const j = await jsonOrThrow(await fetch(p.urls.get, { headers: { Authorization: `Bearer ${key}` }, signal: o.signal }), 'Replicate');
+      if (j.status === 'failed' || j.status === 'canceled') throw new Error('Replicate: ' + (j.error ?? j.status));
+      return j.status === 'succeeded' ? j : undefined;
+    }, { everyMs: 3000, timeoutMs, signal: o.signal, onTick: o.onTick });
+  }
+  const out = Array.isArray(p.output) ? p.output[0] : p.output;
+  if (typeof out !== 'string') throw new Error('Replicate returned no file');
+  return out;
+}
+
+async function lumaRun(pathname: string, body: Record<string, unknown>, o: Opts, timeoutMs: number): Promise<any> {
+  const key = need('LUMA_API_KEY', 'Luma');
+  const headers = { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json', Accept: 'application/json' };
+  const g = await jsonOrThrow(await fetch(`https://api.lumalabs.ai/dream-machine/v1${pathname}`, { method: 'POST', headers, body: JSON.stringify(body), signal: o.signal }), 'Luma');
+  return poll(async () => {
+    const j = await jsonOrThrow(await fetch(`https://api.lumalabs.ai/dream-machine/v1/generations/${g.id}`, { headers, signal: o.signal }), 'Luma');
+    if (j.state === 'failed') throw new Error('Luma: ' + (j.failure_reason ?? 'failed'));
+    return j.state === 'completed' ? j : undefined;
+  }, { everyMs: 4000, timeoutMs, signal: o.signal, onTick: o.onTick });
+}
+
+/** Which cloud providers have keys configured. */
+export function cloudKeys(): Record<string, boolean> {
+  return { openai: !!getKey('OPENAI_API_KEY'), gemini: !!getKey('GEMINI_API_KEY'), stability: !!getKey('STABILITY_API_KEY'), fal: !!getKey('FAL_KEY'), replicate: !!getKey('REPLICATE_API_TOKEN'), luma: !!getKey('LUMA_API_KEY'), runway: !!getKey('RUNWAYML_API_SECRET') };
+}

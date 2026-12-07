@@ -1,0 +1,120 @@
+{
+  "name": "sammi",
+  "productName": "S.A.M.M.I.",
+  "version": "1.0.0",
+  "description": "S.A.M.M.I. - Smart Autonomous Multimodal Machine Intelligence. Local-first Windows desktop AI assistant.",
+  "main": "dist/main/main.js",
+  "private": true,
+  "license": "MIT",
+  "scripts": {
+    "icons": "node scripts/gen-icons.js",
+    "build:css": "tailwindcss -c tailwind.config.js -i src/renderer/styles.css -o dist/renderer/styles.css --minify",
+    "build:ts": "tsc -p tsconfig.json",
+    "build:renderer": "esbuild src/renderer/app.ts --bundle --format=iife --target=chrome120 --outfile=dist/renderer/app.js --sourcemap",
+    "build:static": "node scripts/copy-static.js",
+    "build": "npm run icons && npm run build:ts && npm run build:renderer && npm run build:css && npm run build:static",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.renderer.json --noEmit",
+    "start": "electron .",
+    "test": "node --test --test-reporter=spec \"dist/tests/*.test.js\"",
+    "test:lifecycle": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/Test-Lifecycle.ps1",
+    "screenshots": "electron . --capture-screenshots",
+    "docs": "electron scripts/build-docs.js",
+    "dist": "npm run build && electron-builder --win --x64 --publish never",
+    "apk": "powershell -NoProfile -ExecutionPolicy Bypass -File mobile/build-apk.ps1"
+  },
+  "dependencies": {
+    "ajv": "^8.17.1",
+    "ffmpeg-static": "^5.3.0",
+    "msedge-tts": "^2.1.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "electron": "^33.2.1",
+    "electron-builder": "^25.1.8",
+    "esbuild": "^0.24.0",
+    "marked": "^15.0.4",
+    "tailwindcss": "^3.4.17",
+    "typescript": "^5.7.2"
+  },
+  "build": {
+    "appId": "ai.sammi.desktop",
+    "productName": "SAMMI",
+    "executableName": "SAMMI",
+    "copyright": "S.A.M.M.I. - Smart Autonomous Multimodal Machine Intelligence",
+    "directories": {
+      "output": "../Installer",
+      "buildResources": "build"
+    },
+    "electronDist": "node_modules/electron/dist",
+    "files": [
+      "dist/main/**",
+      "dist/shared/**",
+      "dist/renderer/**",
+      "!**/*.map",
+      "assets/**",
+      "package.json"
+    ],
+    "asarUnpack": [
+      "node_modules/ffmpeg-static/**"
+    ],
+    "extraResources": [
+      {
+        "from": "python",
+        "to": "python",
+        "filter": [
+          "stt_server.py",
+          "tts_server.py"
+        ]
+      },
+      {
+        "from": "scripts",
+        "to": "scripts",
+        "filter": [
+          "Setup-Voice.ps1"
+        ]
+      },
+      {
+        "from": "../Guide",
+        "to": "Guide",
+        "filter": [
+          "*.pdf"
+        ]
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "assets/icon.ico",
+      "artifactName": "SAMMI-Portable-${version}-win-x64.${ext}",
+      "signAndEditExecutable": true
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": "always",
+      "createStartMenuShortcut": true,
+      "shortcutName": "S.A.M.M.I.",
+      "uninstallDisplayName": "S.A.M.M.I. ${version}",
+      "include": "build/installer.nsh",
+      "artifactName": "SAMMI-Setup-${version}.${ext}",
+      "installerIcon": "assets/icon.ico",
+      "uninstallerIcon": "assets/icon.ico",
+      "deleteAppDataOnUninstall": false,
+      "runAfterFinish": true,
+      "license": "build/license.txt"
+    }
+  }
+}

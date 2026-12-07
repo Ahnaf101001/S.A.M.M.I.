@@ -1,0 +1,29 @@
+# --- secrets & personal data (never commit) ---
+.env
+.env.*
+!.env.example
+config/settings.json
+config/settings.json.broken-*
+mobile/signing/
+*.jks
+*.keystore
+vault/
+logs/
+run/
+outputs/
+
+# --- dependencies & build output ---
+node_modules/
+dist/
+mobile/build/
+python/.venv/
+python/models/
+__pycache__/
+*.pyc
+
+# --- OS / editor ---
+Thumbs.db
+desktop.ini
+.DS_Store
+.vscode/
+*.log

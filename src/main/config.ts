@@ -1,0 +1,205 @@
+import * as fs from 'fs';
+import { paths, ensureDir } from './paths';
+import type { ProviderId } from '../shared/types';
+import * as crypto from 'crypto';
+
+export interface Settings {
+  provider: ProviderId;
+  models: Record<ProviderId, string>;
+  visionModels: Record<ProviderId, string>;
+  embedModel: string;
+  sttProvider: 'local' | 'openai' | 'gemini';
+  sttModel: string; // faster-whisper size for local
+  /** auto = best available (ElevenLabs/OpenAI key → Edge neural online → Kokoro offline → Windows) */
+  ttsProvider: TtsEngine;
+  ttsVoice: string;            // Windows voice name (system engine)
+  voice: VoiceSettings;
+  wakeWord: boolean;
+  pushToTalk: boolean;
+  screenVision: boolean;
+  cameraVision: boolean;
+  language: 'auto' | 'en' | 'bn';
+  hotkey: string;
+  approvalTimeoutSec: number;
+  maxAgentSteps: number;
+  ollamaUrl: string;
+  controlPort: number;
+  sttPort: number;
+  userName: string;
+  location: string; // for weather default
+  watchdog: { cpuTempC: number; gpuTempC: number; ramPercent: number };
+  routines: { thermalWatchdog: boolean; ramWatchdog: boolean; dailyBrief: boolean; dailyBriefTime: string };
+  safeApps: string[];
+  /** offline = local only · online = cloud LLM + web + cloud media · hybrid = local for system tasks, cloud/web when available */
+  networkMode: NetworkMode;
+  /** cool / balanced / performance — HUD frame rate, model memory, GPU auto-unload */
+  thermalMode: ThermalMode;
+  ollamaKeepAlive: string;   // e.g. "5m" (balanced); cool/performance derive from it
+  ollamaNumCtx: number;      // context window for local models (2048 keeps VRAM low)
+  gpuUnloadTempC: number;    // unload local models from VRAM above this GPU temperature
+  telemetryIntervalMs: number;
+  media: MediaSettings;
+  remote: { enabled: boolean; port: number; key: string; allowApprovals: boolean };
+  firstRunDone: boolean;
+}
+
+export type TtsEngine = 'auto' | 'kokoro' | 'edge' | 'openai' | 'elevenlabs' | 'system';
+export interface VoiceSettings {
+  pitch: number;               // % relative, e.g. -10 = lower / huskier
+  rate: number;                // % relative, e.g. -8 = slightly unhurried
+  kokoroVoice: string;         // Kokoro id or blend, e.g. "af_bella:60,af_nicole:40"
+  edgeVoice: string;           // e.g. en-US-AvaNeural
+  edgeVoiceBn: string;         // Bangla neural voice
+  openaiVoice: string;         // shimmer / nova / sage …
+  elevenVoiceId: string;
+  elevenModel: string;
+}
+
+export type NetworkMode = 'offline' | 'online' | 'hybrid';
+export type ThermalMode = 'cool' | 'balanced' | 'performance';
+export type CloudImageProvider = 'openai' | 'gemini' | 'stability' | 'fal' | 'replicate' | 'luma';
+export type CloudVideoProvider = 'gemini' | 'fal' | 'replicate' | 'luma' | 'runway';
+
+export interface MediaSettings {
+  /** local = ComfyUI/A1111/FFmpeg only · cloud = API providers only · auto = local when running, else cloud */
+  engine: 'auto' | 'local' | 'cloud';
+  localImage: 'auto' | 'comfyui' | 'a1111';
+  comfyUrl: string;
+  a1111Url: string;
+  comfyCheckpoint: string;         // blank = first checkpoint ComfyUI reports
+  comfyImageWorkflow: string;      // optional API-format workflow JSON (SDXL/Flux…) with {{prompt}} placeholders
+  comfyVideoWorkflow: string;      // optional API-format workflow JSON (AnimateDiff/SVD/Wan/CogVideoX)
+  cloudImage: CloudImageProvider;
+  cloudVideo: CloudVideoProvider;
+  imageModels: Record<CloudImageProvider, string>;
+  videoModels: Record<CloudVideoProvider, string>;
+  negativePrompt: string;
+  style: string;                   // appended style preset, e.g. "cinematic, 35mm"
+  width: number;
+  height: number;
+  steps: number;
+  videoSeconds: number;
+}
+
+export const DEFAULT_SETTINGS: Settings = {
+  provider: 'ollama',
+  models: { ollama: 'qwen2.5:3b', gemini: 'gemini-2.5-flash', openai: 'gpt-4o-mini' },
+  visionModels: { ollama: 'qwen2.5vl:3b', gemini: 'gemini-2.5-flash', openai: 'gpt-4o-mini' },
+  embedModel: 'nomic-embed-text',
+  sttProvider: 'local',
+  sttModel: 'small',
+  ttsProvider: 'auto',
+  ttsVoice: '',
+  voice: { pitch: -10, rate: -8, kokoroVoice: 'af_bella:60,af_nicole:40', edgeVoice: 'en-US-AvaNeural', edgeVoiceBn: 'bn-BD-NabanitaNeural', openaiVoice: 'shimmer', elevenVoiceId: 'EXAVITQu4vr4xnSDxMaL', elevenModel: 'eleven_flash_v2_5' },
+  wakeWord: false,
+  pushToTalk: true,
+  screenVision: false,
+  cameraVision: false,
+  language: 'auto',
+  hotkey: 'Alt+Space',
+  approvalTimeoutSec: 90,
+  maxAgentSteps: 6,
+  ollamaUrl: 'http://127.0.0.1:11434',
+  controlPort: 47823,
+  sttPort: 47824,
+  userName: '',
+  location: 'Dhaka',
+  watchdog: { cpuTempC: 90, gpuTempC: 85, ramPercent: 92 },
+  routines: { thermalWatchdog: true, ramWatchdog: true, dailyBrief: false, dailyBriefTime: '09:00' },
+  networkMode: 'hybrid',
+  thermalMode: 'balanced',
+  ollamaKeepAlive: '5m',
+  ollamaNumCtx: 2048,
+  gpuUnloadTempC: 80,
+  telemetryIntervalMs: 2000,
+  media: {
+    engine: 'auto', localImage: 'auto', comfyUrl: 'http://127.0.0.1:8188', a1111Url: 'http://127.0.0.1:7860',
+    comfyCheckpoint: '', comfyImageWorkflow: '', comfyVideoWorkflow: '',
+    cloudImage: 'openai', cloudVideo: 'fal',
+    imageModels: { openai: 'gpt-image-1', gemini: 'imagen-4.0-generate-001', stability: 'core', fal: 'fal-ai/flux/schnell', replicate: 'black-forest-labs/flux-schnell', luma: 'photon-1' },
+    videoModels: { gemini: 'veo-3.0-fast-generate-001', fal: 'fal-ai/ltx-video', replicate: 'minimax/video-01', luma: 'ray-2', runway: 'gen4_turbo' },
+    negativePrompt: 'blurry, low quality, distorted, watermark, text artifacts',
+    style: '', width: 1024, height: 1024, steps: 25, videoSeconds: 5,
+  },
+  remote: { enabled: false, port: 47825, key: '', allowApprovals: true },
+  firstRunDone: false,
+  safeApps: ['notepad', 'calc', 'calculator', 'explorer', 'chrome', 'msedge', 'edge', 'firefox', 'code', 'vscode', 'spotify', 'paint', 'mspaint', 'terminal', 'wt', 'cmd', 'powershell', 'taskmgr', 'settings', 'snippingtool', 'obsidian', 'discord', 'slack', 'teams', 'word', 'excel', 'powerpoint', 'outlook', 'vlc', 'steam'],
+};
+
+function deepMerge<T>(base: T, over: Partial<T>): T {
+  const out: any = Array.isArray(base) ? [...(base as any)] : { ...base };
+  for (const [k, v] of Object.entries(over ?? {})) {
+    if (v && typeof v === 'object' && !Array.isArray(v) && typeof (base as any)[k] === 'object') out[k] = deepMerge((base as any)[k], v as any);
+    else if (v !== undefined) out[k] = v;
+  }
+  return out;
+}
+
+let current: Settings | null = null;
+
+export function loadSettings(): Settings {
+  if (current) return current;
+  ensureDir(paths.config);
+  let file: Partial<Settings> = {};
+  const existed = fs.existsSync(paths.settingsFile);
+  if (existed) {
+    const raw = fs.readFileSync(paths.settingsFile, 'utf8').replace(/^\uFEFF/, ''); // tolerate a BOM (PowerShell 5 Set-Content)
+    try { file = JSON.parse(raw); }
+    catch {
+      // Never silently replace a user's settings: keep the unreadable file next to the new defaults.
+      const bak = paths.settingsFile + '.broken-' + Date.now();
+      try { fs.copyFileSync(paths.settingsFile, bak); } catch { /* ignore */ }
+      console.error(`settings.json could not be parsed — saved a copy as ${bak} and loaded defaults`);
+    }
+  }
+  current = deepMerge(DEFAULT_SETTINGS, file);
+  let dirty = !existed;
+  // Upgrading an existing install: don't show the first-run wizard again.
+  if (existed && (file as any).firstRunDone === undefined) { current.firstRunDone = true; dirty = true; }
+  // Upgrading from the old Windows-only voice: switch to the new husky neural pipeline (still falls back to Windows voices).
+  if (existed && !(file as any).voice && current.ttsProvider === 'system') { current.ttsProvider = 'auto'; dirty = true; }
+  if (!current.remote.key) { current.remote.key = crypto.randomBytes(9).toString('base64url'); dirty = true; }
+  if (dirty) saveSettings(current);
+  return current;
+}
+
+export function saveSettings(s: Settings) {
+  current = s;
+  ensureDir(paths.config);
+  fs.writeFileSync(paths.settingsFile, JSON.stringify(s, null, 2), 'utf8');
+}
+
+export function updateSettings(patch: Partial<Settings>): Settings {
+  const s = deepMerge(loadSettings(), patch);
+  saveSettings(s);
+  return s;
+}
+
+// ---------- .env (API keys) ----------
+export function loadEnv(): Record<string, string> {
+  const env: Record<string, string> = {};
+  try {
+    for (const line of fs.readFileSync(paths.envFile, 'utf8').split(/\r?\n/)) {
+      const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*)\s*$/);
+      if (m) env[m[1]] = m[2].replace(/^["']|["']$/g, '');
+    }
+  } catch { /* no .env */ }
+  return env;
+}
+
+export type KeyName = 'GEMINI_API_KEY' | 'OPENAI_API_KEY' | 'BRAVE_API_KEY' | 'STABILITY_API_KEY' | 'FAL_KEY' | 'REPLICATE_API_TOKEN' | 'LUMA_API_KEY' | 'RUNWAYML_API_SECRET' | 'ELEVENLABS_API_KEY';
+export const MEDIA_KEYS: Record<string, KeyName> = { openai: 'OPENAI_API_KEY', gemini: 'GEMINI_API_KEY', stability: 'STABILITY_API_KEY', fal: 'FAL_KEY', replicate: 'REPLICATE_API_TOKEN', luma: 'LUMA_API_KEY', runway: 'RUNWAYML_API_SECRET' };
+
+export function getKey(name: KeyName): string {
+  return process.env[name] || loadEnv()[name] || '';
+}
+
+export function setEnvKey(name: string, value: string) {
+  let text = '';
+  try { text = fs.readFileSync(paths.envFile, 'utf8'); } catch { /* new */ }
+  const re = new RegExp(`^${name}=.*$`, 'm');
+  const line = `${name}=${value}`;
+  text = re.test(text) ? text.replace(re, line) : (text.trimEnd() + (text ? '\n' : '') + line + '\n');
+  fs.writeFileSync(paths.envFile, text, 'utf8');
+  process.env[name] = value;
+}

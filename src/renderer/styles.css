@@ -1,0 +1,136 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --cy: 34 211 238;
+  --em: 52 211 153;
+  --bg: 3 8 18;
+}
+
+html, body { background: #030812; }
+html, body { font-family: "Segoe UI Variable Text", "Segoe UI", "Nirmala UI", "Vrinda", system-ui, sans-serif; }
+.font-display { font-family: "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif; }
+.drag { -webkit-app-region: drag; }
+.no-drag, button, input, select, a, .no-drag * { -webkit-app-region: no-drag; }
+
+@layer components {
+  /* Fully opaque: the window itself is non-transparent and every layer paints a solid base colour. */
+  .hud-shell {
+    background-color: #030812;
+    background-image:
+      radial-gradient(1200px 600px at 50% 45%, rgba(14, 116, 144, 0.16), transparent 60%),
+      radial-gradient(800px 500px at 85% 0%, rgba(16, 185, 129, 0.06), transparent 60%),
+      linear-gradient(180deg, #040a16, #02060e);
+    border: 1px solid rgba(var(--cy) / 0.18);
+  }
+  body.capture .hud-shell { border-radius: 0; }
+  /* Centre panel: solid obsidian glass behind the neural core (canvas paints the same #040a15). */
+  .core-panel { @apply rounded-2xl border border-cyan-400/15; background-color: #040a15; box-shadow: inset 0 1px 0 rgba(255,255,255,0.03), 0 0 0 1px rgba(2,6,14,0.9); }
+  .mode-switch { @apply flex h-7 items-center overflow-hidden rounded-full border border-slate-600/50 bg-slate-900 text-[11px]; }
+  .mode-switch button { @apply h-full px-2.5 text-slate-400 transition hover:text-white; }
+  .mode-switch button.active[data-mode="offline"] { @apply bg-slate-200 text-slate-900; }
+  .mode-switch button.active[data-mode="hybrid"] { @apply bg-cyan-400 text-slate-950; }
+  .mode-switch button.active[data-mode="online"] { @apply bg-emerald-400 text-slate-950; }
+  .tab { @apply rounded-md px-2.5 py-1 text-slate-400 hover:bg-cyan-400/10 hover:text-cyan-100; }
+  .tab.active { @apply bg-cyan-400/15 text-cyan-100; }
+  .media-card { @apply mt-1.5 overflow-hidden rounded-lg border border-cyan-400/25 bg-black; }
+  .media-card img, .media-card video { @apply block max-h-[260px] w-full cursor-pointer object-contain; background: #000; }
+  .media-actions { @apply mt-1.5 flex items-center gap-2 text-[11px]; }
+  .media-actions button { @apply rounded border border-cyan-400/25 px-2 py-0.5 text-cyan-200 hover:bg-cyan-400/10; }
+  .log-item.media { @apply border-cyan-400/20 bg-slate-900/70; }
+  .hud-grid {
+    background-image: linear-gradient(rgba(var(--cy) / 0.035) 1px, transparent 1px), linear-gradient(90deg, rgba(var(--cy) / 0.035) 1px, transparent 1px);
+    background-size: 44px 44px;
+    mask-image: radial-gradient(ellipse at center, black 30%, transparent 80%);
+  }
+  .logo-mark {
+    @apply h-7 w-7 rounded-full;
+    background: radial-gradient(circle at 50% 50%, rgba(var(--cy) / 0.9) 0 18%, transparent 19% 38%, rgba(var(--cy) / 0.7) 39% 43%, transparent 44% 60%, rgba(var(--cy) / 0.35) 61% 64%, transparent 65%);
+    box-shadow: 0 0 18px rgba(var(--cy) / 0.45);
+  }
+  .chip { @apply flex h-7 items-center gap-1.5 rounded-full border border-slate-600/40 bg-slate-900/50 px-3 text-[11px] text-slate-300; }
+  .chip .dot { @apply inline-block h-1.5 w-1.5 rounded-full bg-slate-500; }
+  .chip.ok .dot { @apply bg-emerald-400; box-shadow: 0 0 8px rgb(52 211 153); }
+  .chip.warn .dot { @apply bg-amber-400; }
+  .chip.bad .dot { @apply bg-rose-500; }
+  .chip-dim { @apply font-mono text-slate-500; }
+  .icon-btn { @apply grid h-8 w-8 place-items-center rounded-lg text-slate-400 transition hover:bg-cyan-400/10 hover:text-cyan-200; }
+  .shutdown-btn { @apply ml-1 flex h-8 items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 text-[12px] font-semibold text-rose-300 transition hover:bg-rose-500/25 hover:text-white; }
+
+  .panel { @apply rounded-2xl border border-cyan-400/10 bg-slate-950/70 p-4; box-shadow: inset 0 1px 0 rgba(255,255,255,0.03); }
+  .panel-head { @apply mb-3 flex items-center justify-between text-[10px] font-semibold uppercase tracking-[0.28em] text-cyan-300/70; }
+
+  .log-scroll::-webkit-scrollbar { width: 6px; }
+  .log-scroll::-webkit-scrollbar-thumb { background: rgba(var(--cy) / 0.18); border-radius: 3px; }
+  .log-item { @apply relative rounded-xl border border-transparent px-3 py-2 text-[13px] leading-snug; animation: logIn .28s ease-out; }
+  .log-item .meta { @apply mb-0.5 flex items-center gap-2 text-[10px] uppercase tracking-[0.16em] text-slate-500; }
+  .log-item.user { @apply bg-slate-800/40 text-slate-100; }
+  .log-item.assistant { @apply border-cyan-400/15 bg-cyan-400/[0.06] text-cyan-50; }
+  .log-item.tool { @apply border-l-2 border-l-sky-400/60 bg-slate-900/40 font-mono text-[11.5px] text-slate-300; }
+  .log-item.tool.error { @apply border-l-rose-500 text-rose-200; }
+  .log-item.tool.pending, .log-item.approval.pending { @apply border-l-2 border-l-amber-400 bg-amber-400/[0.06] text-amber-100; }
+  .log-item.tool.denied, .log-item.approval.denied { @apply border-l-2 border-l-rose-500/70 text-rose-200/80 line-through decoration-rose-400/40; }
+  .log-item.approval.approved { @apply border-l-2 border-l-emerald-400 text-emerald-200; }
+  .log-item.system { @apply text-[12px] text-slate-400; }
+  .log-item.error { @apply border-rose-500/30 bg-rose-500/10 text-rose-200; }
+  .log-item.citation { @apply bg-transparent py-1; }
+  .cite { @apply mr-1.5 mt-1 inline-flex max-w-full items-center gap-1 truncate rounded-md border border-cyan-400/20 bg-cyan-400/5 px-2 py-0.5 text-[11px] text-cyan-200 hover:border-cyan-300/60 hover:text-white; }
+  .badge { @apply rounded px-1.5 py-px text-[9px] font-bold tracking-wider; }
+  .badge.ok { @apply bg-emerald-400/15 text-emerald-300; }
+  .badge.running { @apply bg-sky-400/15 text-sky-300; }
+  .badge.error { @apply bg-rose-500/15 text-rose-300; }
+  .badge.pending { @apply bg-amber-400/20 text-amber-300; }
+  .badge.approved { @apply bg-emerald-400/15 text-emerald-300; }
+  .badge.denied { @apply bg-rose-500/15 text-rose-300; }
+
+  .state-label { @apply rounded-full border border-cyan-300/20 bg-slate-950/60 px-4 py-1 text-[11px] font-semibold tracking-[0.4em] text-cyan-200; }
+
+  .metric-row { @apply flex items-baseline justify-between; }
+  .metric-label { @apply text-[11px] font-semibold uppercase tracking-[0.2em] text-slate-400; }
+  .metric-val { @apply font-mono text-[18px] font-semibold text-white; font-variant-numeric: tabular-nums; }
+  .metric-sub { @apply mt-0.5 font-mono text-[11px] text-slate-500; }
+  .spark { @apply mt-1 block h-[30px] w-full; }
+  .disk-row { @apply text-[10.5px] leading-tight text-slate-400; }
+  .bar { @apply mt-0.5 h-1 w-full overflow-hidden rounded-full bg-slate-800; }
+  .bar > i { @apply block h-full rounded-full; background: linear-gradient(90deg, rgb(var(--em)), rgb(var(--cy))); }
+
+  .mic-btn { @apply grid h-12 w-12 shrink-0 place-items-center rounded-full border border-cyan-300/30 bg-cyan-400/10 text-cyan-200 transition; box-shadow: 0 0 22px rgba(var(--cy) / 0.18); }
+  .mic-btn:hover { @apply bg-cyan-400/20 text-white; }
+  .mic-btn.live { @apply border-emerald-300/70 bg-emerald-400/25 text-white; box-shadow: 0 0 0 6px rgba(var(--em) / 0.12), 0 0 34px rgba(var(--em) / 0.55); }
+  .ask-input { @apply h-11 min-w-0 flex-1 rounded-xl border border-slate-600/40 bg-slate-950/60 px-4 text-[14px] text-white outline-none placeholder:text-slate-500 focus:border-cyan-400/50; }
+  .send-btn { @apply grid h-11 w-11 place-items-center rounded-xl bg-cyan-400 text-slate-950 transition hover:bg-cyan-300; }
+  .toggle { @apply flex h-9 items-center gap-2 rounded-lg border border-slate-600/40 bg-slate-900/50 px-3 text-[12px] text-slate-300 transition hover:border-cyan-400/40; }
+  .toggle i { @apply inline-block h-2 w-2 rounded-full bg-slate-600; }
+  .toggle.on { @apply border-emerald-400/50 bg-emerald-400/10 text-emerald-100; }
+  .toggle.on i { @apply bg-emerald-400; box-shadow: 0 0 8px rgb(var(--em)); }
+  .select { @apply h-9 rounded-lg border border-slate-600/40 bg-slate-900 px-2 text-[12px] text-slate-200 outline-none focus:border-cyan-400/60; }
+  .stop-btn { @apply flex h-9 items-center gap-1.5 rounded-lg border border-rose-400/40 bg-rose-500/15 px-3 text-[12px] font-semibold text-rose-200 transition hover:bg-rose-500/30; }
+
+  .approval { @apply absolute left-1/2 top-1/2 w-[min(520px,92%)] -translate-x-1/2 -translate-y-1/2 rounded-2xl border border-amber-400/50 bg-[#060b15] p-5; box-shadow: 0 0 0 1px rgba(251,191,36,.15), 0 0 60px rgba(251,146,60,.25); animation: popIn .22s ease-out; }
+  .approve-btn { @apply flex h-10 items-center gap-2 rounded-lg bg-emerald-400 px-5 text-[13px] font-bold text-slate-950 hover:bg-emerald-300; }
+  .deny-btn { @apply flex h-10 items-center gap-2 rounded-lg border border-rose-400/50 bg-rose-500/15 px-5 text-[13px] font-bold text-rose-200 hover:bg-rose-500/30; }
+  kbd { @apply rounded border border-white/20 px-1 font-mono text-[10px] opacity-70; }
+
+  .modal { @apply absolute inset-0 z-30 grid place-items-center; background: rgba(2, 6, 14, 0.88); animation: fadeIn .18s ease-out; }
+  .modal-card { @apply max-h-[90%] w-[min(860px,92%)] overflow-y-auto rounded-2xl border border-cyan-400/25 bg-[#060d1a] p-6; box-shadow: 0 0 80px rgba(var(--cy) / 0.15); }
+  .field { @apply flex flex-col gap-1.5; }
+  .field > span { @apply text-[11px] font-semibold uppercase tracking-[0.16em] text-slate-400; }
+  .field em { @apply ml-1 normal-case not-italic tracking-normal text-emerald-300; }
+  .text-in { @apply h-9 w-full rounded-lg border border-slate-600/40 bg-slate-900 px-3 text-[13px] text-white outline-none focus:border-cyan-400/60; }
+  .ghost-btn { @apply h-9 shrink-0 rounded-lg border border-cyan-400/30 px-3 text-[12px] text-cyan-200 hover:bg-cyan-400/10; }
+  .primary-btn { @apply h-9 shrink-0 rounded-lg bg-cyan-400 px-4 text-[13px] font-semibold text-slate-950 hover:bg-cyan-300; box-shadow: 0 0 18px rgba(34,211,238,.35); }
+  .range { @apply h-9 w-full cursor-pointer; accent-color: #22d3ee; }
+  .seg { @apply grid grid-cols-3 gap-2; }
+  .wiz-page h2 { letter-spacing: .01em; }
+  .seg button { @apply flex flex-col items-start rounded-xl border border-slate-600/40 bg-slate-900/60 px-4 py-3 text-left text-[13px] text-slate-200 transition hover:border-cyan-400/40; }
+  .seg button small { @apply text-[11px] text-slate-500; }
+  .seg button.active { @apply border-cyan-300/70 bg-cyan-400/10 text-white; box-shadow: 0 0 24px rgba(var(--cy) / 0.15); }
+
+  .toast { @apply absolute bottom-24 left-1/2 z-40 -translate-x-1/2 rounded-xl border border-cyan-400/30 bg-slate-950/95 px-4 py-2 text-[13px] text-cyan-100; animation: popIn .2s ease-out; }
+}
+
+@keyframes logIn { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+@keyframes popIn { from { opacity: 0; transform: translate(-50%, -46%) scale(.97); } to { opacity: 1; } }
+@keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
+.toast { animation: none; }
