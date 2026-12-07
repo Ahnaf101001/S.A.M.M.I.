@@ -1,16 +1,9 @@
 import type { ToolDef } from './registry';
 import { runPS, runPSJson, psq } from '../ps';
 import { loadSettings } from '../config';
+import { launch, planLaunch, resolveApp, APP_ALIASES } from './launcher';
 
-const APP_ALIASES: Record<string, string> = {
-  notepad: 'notepad.exe', calculator: 'calc.exe', calc: 'calc.exe', paint: 'mspaint.exe', mspaint: 'mspaint.exe',
-  explorer: 'explorer.exe', 'file explorer': 'explorer.exe', files: 'explorer.exe', cmd: 'cmd.exe', 'command prompt': 'cmd.exe',
-  powershell: 'powershell.exe', terminal: 'wt.exe', 'windows terminal': 'wt.exe', 'task manager': 'taskmgr.exe', taskmgr: 'taskmgr.exe',
-  settings: 'ms-settings:', 'control panel': 'control.exe', chrome: 'chrome.exe', 'google chrome': 'chrome.exe', edge: 'msedge.exe',
-  'microsoft edge': 'msedge.exe', msedge: 'msedge.exe', firefox: 'firefox.exe', 'vs code': 'code', vscode: 'code', code: 'code',
-  'visual studio code': 'code', 'snipping tool': 'snippingtool.exe', word: 'winword.exe', excel: 'excel.exe', powerpoint: 'powerpnt.exe',
-  outlook: 'outlook.exe', spotify: 'spotify:', 'microsoft store': 'ms-windows-store:', store: 'ms-windows-store:',
-};
+export { resolveApp, planLaunch };
 
 const C_USER32 = `
 Add-Type -Namespace S -Name W -MemberDefinition @'
@@ -87,37 +80,28 @@ export function parseHotkey(combo: string): number[] {
 
 const DANGEROUS_HOTKEYS = [/alt\s*\+\s*f4/i, /ctrl\s*\+\s*w\b/i, /\bdel(ete)?\b/i, /shift\s*\+\s*del/i, /ctrl\s*\+\s*shift\s*\+\s*esc/i, /win\s*\+\s*l\b/i, /ctrl\s*\+\s*alt/i];
 
-export function resolveApp(name: string): string {
-  const k = name.trim().toLowerCase().replace(/\.exe$/, '');
-  return APP_ALIASES[k] ?? name.trim();
-}
-
 export const osTools: ToolDef[] = [
   {
-    name: 'open_app', domain: 'os', description: 'Launch an application, Windows Settings page or URL by friendly name (e.g. "chrome", "notepad", "vs code", "spotify").',
-    parameters: { type: 'object', properties: { name: { type: 'string', description: 'App name, alias, or Start-menu name' }, args: { type: 'string', description: 'Optional arguments, e.g. a URL or file path' } }, required: ['name'] },
+    name: 'open_app', domain: 'os', description: 'Open anything on Windows by name: installed apps ("chrome", "vs code", "whatsapp"), "This PC" / File Explorer, drives ("E:", "H drive"), folders (Downloads, Documents, Recycle Bin), Windows Settings pages ("bluetooth settings", "display settings"), or a URL.',
+    parameters: { type: 'object', properties: { name: { type: 'string', description: 'App name, shell folder ("This PC"), drive ("E:"), Settings page, folder path or URL' }, args: { type: 'string', description: 'Optional arguments, e.g. a URL or file path' } }, required: ['name'] },
     tier: (a: any) => {
       const n = String(a.name).toLowerCase();
+      const plan = planLaunch(String(a.name), () => false);
+      if (plan.kind === 'explorer' || plan.kind === 'uri') return 1;
       const known = loadSettings().safeApps.some((s) => n.includes(s)) || APP_ALIASES[n.replace(/\.exe$/, '')] !== undefined;
       return known && !/[\\/]/.test(n) ? 1 : (/[\\/]|\.(bat|cmd|ps1|vbs|msi|exe)$/.test(n) ? 2 : 1);
     },
-    describe: (a: any) => `Launch application "${a.name}"${a.args ? ` with arguments "${a.args}"` : ''}`,
-    examples: ['Open Chrome', 'Launch VS Code', 'notepad kholo', 'ক্যালকুলেটর খোলো'],
+    describe: (a: any) => `Open "${a.name}"${a.args ? ` with arguments "${a.args}"` : ''}`,
+    examples: ['Open Chrome', 'Open This PC', 'Open E drive', 'Open Downloads', 'Open bluetooth settings', 'notepad kholo', 'ক্যালকুলেটর খোলো'],
     run: async (a: any) => {
-      const target = resolveApp(a.name);
-      const script = `
-$t=${psq(target)}; $args2=${psq(a.args ?? '')}; $name=${psq(a.name)}
-try {
-  if ($t -match ':$') { Start-Process $t; 'started ' + $t; return }
-  if ($args2) { Start-Process -FilePath $t -ArgumentList $args2 } else { Start-Process -FilePath $t }
-  'started ' + $t
-} catch {
-  $app = Get-StartApps | Where-Object { $_.Name -like "*$name*" } | Select-Object -First 1
-  if ($app) { Start-Process ("shell:AppsFolder\\" + $app.AppID); 'started ' + $app.Name } else { throw "Could not find an app named '$name'" }
-}`;
-      const r = await runPS(script, 15000);
-      if (r.code !== 0) return { ok: false, summary: r.stderr.split('\n')[0] || `Could not open ${a.name}` };
-      return { ok: true, summary: `Opened ${r.stdout.trim().replace(/^started /, '')}.` };
+      const r = await launch(String(a.name), a.args ?? '');
+      if (!r.ok) {
+        const err = (r.error ?? `I couldn't open ${a.name}`).replace(/[.\s]+$/, '');
+        const say = r.how === 'drive' ? `${err} — want This PC instead?` : /couldn't find an app/.test(err) ? `${err}. Is it installed under another name?` : `That didn't open: ${err}.`;
+        return { ok: false, summary: `${err}.`, say };
+      }
+      const label = r.label.charAt(0).toUpperCase() + r.label.slice(1);
+      return { ok: true, summary: `Opened ${label}.`, say: `${label} is open.` };
     },
   },
   {

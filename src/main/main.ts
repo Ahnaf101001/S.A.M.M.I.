@@ -12,20 +12,22 @@ import { PERF, ollamaPolicy, shouldUnload } from './thermal';
 import { resolveProvider, checkInternet, Availability } from './modes';
 import { RemoteServer, lanAddresses } from './remote';
 import { listMedia, resolveMediaFile, cloudKeys } from './media';
-import { localStatus } from './media';
+import { localStatus, imageEngine } from './media';
+import { detectHardware, calibrate, Calibration, Hardware } from './media/engine';
+import * as QRCode from 'qrcode';
 import { createLogger, closeLogger } from './logger';
 import { telemetry } from './telemetry';
 import { createRegistry } from './tools';
 import { ApprovalGate } from './approval';
 import { Agent } from './agent';
 import { scheduler } from './scheduler';
-import { initVault } from './vault';
+import { initVault, writeNote, readNote } from './vault';
 import { setEmbedder } from './tools/memory';
 import { stt } from './stt';
 import { ollama, gemini, openai } from './providers';
 import { tts } from './tts';
 import { stripWakeWord } from './lang';
-import { mentionsName, wakeAck } from './persona';
+import { mentionsName, wakeAck, addressTerms } from './persona';
 import { runPS } from './ps';
 import { runCaptureDemo } from './capture';
 
@@ -64,7 +66,10 @@ let ollamaOnline = false;
 let internet = true;
 let warmedModel = '';
 let lastUnload = 0;
-let mediaStatus = { comfyui: false, a1111: false, ffmpeg: false };
+let mediaStatus: Awaited<ReturnType<typeof localStatus>> = { comfyui: false, a1111: false, ffmpeg: false, installed: false, engineKind: null, engineDir: null, autoStart: true };
+let engineCal: (Calibration & Hardware) | null = null;
+let engineInstalling = false;
+let pairQr = '';
 const startedAt = Date.now();
 const controlToken = crypto.randomBytes(16).toString('hex');
 
@@ -142,14 +147,27 @@ const remote: RemoteServer = new RemoteServer({
   resolveMedia: (f) => resolveMediaFile(f),
   speak: (text, lang) => tts.synth(text, lang),
   log: (m) => log.info(m),
+  screen: async () => { const img = await captureScreen('monitor'); agent.logEntry({ kind: 'system', text: '📱 Your phone viewed this screen.' }); return img; },
+  paired: (ip) => { agent.logEntry({ kind: 'system', text: `📱 Phone paired (${ip}). Its key is saved on the phone — that PIN is used up.` }); refreshPairing(true).catch(() => {}); },
 });
+
+/** Keep a fresh pairing PIN + QR code while phone access is on (Settings → Phone App). */
+async function refreshPairing(force = false) {
+  const r = loadSettings().remote;
+  if (!r.enabled || !remote.running) { pairQr = ''; return; }
+  const cur = remote.pin;
+  const p = !force && cur && cur.expiresAt - Date.now() > 60_000 ? cur : remote.newPin();
+  const addr = lanAddresses()[0];
+  pairQr = addr ? await QRCode.toDataURL(RemoteServer.pairLink(`http://${addr}:${remote.port}`, p.pin), { margin: 1, width: 220, color: { dark: '#031018', light: '#e0f7ff' } }) : '';
+  emit({ type: 'settings', payload: publicSettings() });
+}
 
 async function applyRemote() {
   const r = loadSettings().remote;
   if (r.enabled && !remote.running) {
-    try { const port = await remote.start(r.port); log.info(`companion API listening on 0.0.0.0:${port}`); agent.logEntry({ kind: 'system', text: `📱 Companion access on: ${lanAddresses().map((a) => `http://${a}:${port}`).join('  ') || 'port ' + port}` }); }
+    try { const port = await remote.start(r.port); log.info(`companion API listening on 0.0.0.0:${port}`); refreshPairing(true).catch(() => {}); agent.logEntry({ kind: 'system', text: `📱 Companion access on: ${lanAddresses().map((a) => `http://${a}:${port}`).join('  ') || 'port ' + port}` }); }
     catch (e: any) { log.error('companion API failed', e); emit({ type: 'toast', payload: `Companion API could not start on port ${r.port}: ${e.message}` }); }
-  } else if (!r.enabled && remote.running) { remote.stop(); log.info('companion API stopped'); }
+  } else if (!r.enabled && remote.running) { remote.stop(); pairQr = ''; log.info('companion API stopped'); }
 }
 
 // ---------------------------------------------------------------- thermal guard + GPU preference
@@ -247,8 +265,11 @@ function publicSettings(): PublicSettings {
     effectiveProvider: resolveProvider(s.networkMode, s.provider, availability(), 'chat').provider,
     perf: PERF[s.thermalMode], ollamaKeepAlive: s.ollamaKeepAlive, ollamaNumCtx: s.ollamaNumCtx, gpuUnloadTempC: s.gpuUnloadTempC,
     mediaKeys: cloudKeys(),
-    media: { engine: m.engine, localImage: m.localImage, comfyUrl: m.comfyUrl, a1111Url: m.a1111Url, cloudImage: m.cloudImage, cloudVideo: m.cloudVideo, negativePrompt: m.negativePrompt, style: m.style, width: m.width, height: m.height, videoSeconds: m.videoSeconds, localStatus: mediaStatus },
-    remote: { enabled: s.remote.enabled, port: s.remote.port, key: s.remote.key, allowApprovals: s.remote.allowApprovals, addresses: lanAddresses() },
+    media: { engine: m.engine, localImage: m.localImage, comfyUrl: m.comfyUrl, a1111Url: m.a1111Url, cloudImage: m.cloudImage, cloudVideo: m.cloudVideo, negativePrompt: m.negativePrompt, style: m.style, width: m.width, height: m.height, videoSeconds: m.videoSeconds, localStatus: mediaStatus,
+      autoStartLocal: m.autoStartLocal, freeOnline: m.freeOnline, localEngineDir: m.localEngineDir, defaultEngineDir: paths.engines, installing: engineInstalling,
+      calibration: engineCal ? { gpu: engineCal.gpu, vramMB: engineCal.vramMB, ramGB: engineCal.ramGB, profile: engineCal.profile, checkpoint: engineCal.checkpoint, width: engineCal.width, height: engineCal.height, steps: engineCal.steps, flags: engineCal.flags } : null },
+    remote: { enabled: s.remote.enabled, port: s.remote.port, key: s.remote.key, allowApprovals: s.remote.allowApprovals, addresses: lanAddresses(), pin: remote.pin?.pin, pinExpiresAt: remote.pin?.expiresAt, qr: pairQr },
+    userName: s.userName, addressAs: s.addressAs, location: s.location,
     firstRunDone: s.firstRunDone, packaged: PACKAGED, voiceInstalled: stt.installed(), mediaDir: paths.media,
   };
 }
@@ -315,6 +336,31 @@ function createTray() {
   tray.on('click', () => toggleWindow());
 }
 
+// ---------------------------------------------------------------- profile + image engine helpers
+/** Keep the user's profile in the Markdown vault (preferences/profile.md) so every model sees it. */
+function saveProfileNote() {
+  const s = loadSettings();
+  if (!s.userName.trim()) return;
+  const body = [
+    '# User profile', '',
+    `- Name: ${s.userName.trim()}`,
+    `- Call them: ${s.addressAs || s.userName.trim().split(/\s+/)[0]} (by mood: everyday chat / orders / playful moments)`,
+    `- Home city: ${s.location}`,
+    '- Calls the assistant: Sammy (also Sammi, Sami, S.A.M.M.I., স্যামি)', '',
+  ].join('\n');
+  try {
+    let cur = '';
+    try { cur = readNote('preferences/profile.md').content; } catch { /* new */ }
+    if (!cur.includes(body.trim())) writeNote('preferences/profile.md', body, { overwrite: true, tags: ['profile'] });
+  } catch (e) { log.warn('profile note: ' + (e as Error).message); }
+}
+
+async function calibrateEngine() {
+  const hw = await detectHardware();
+  engineCal = { ...hw, ...calibrate(hw) };
+  log.info(`image engine calibration: ${hw.gpu} ${hw.vramMB} MB VRAM, ${hw.ramGB} GB RAM → ${engineCal.profile} (${engineCal.checkpoint}, ${engineCal.width}px, ${engineCal.steps} steps)`);
+}
+
 // ---------------------------------------------------------------- IPC
 function registerIpc() {
   ipcMain.handle('submit-text', (_e, text: string, source: 'typed' | 'voice') => { agent.handle(text, source); });
@@ -333,7 +379,7 @@ function registerIpc() {
       else if (agent.state === 'speaking' && text.length > 2) triggered = false;
     }
     if (triggered && text && !/^\[?(blank_audio|music|silence)\]?$/i.test(text)) agent.handle(text, 'voice');
-    else if (triggered && !text && mode === 'wake') agent.say(wakeAck(r.lang), r.lang);
+    else if (triggered && !text && mode === 'wake') agent.say(wakeAck(r.lang, addressTerms(loadSettings().userName, loadSettings().addressAs)), r.lang);
     return { text, lang: r.lang, triggered };
   });
   ipcMain.handle('vision-frame', (_e, _kind: string, dataUrl: string) => {
@@ -377,6 +423,24 @@ function registerIpc() {
     return { ok: true, message: 'Voice engine setup opened in a new window. Restart S.A.M.M.I. when it finishes.' };
   });
   ipcMain.handle('refresh-models', async () => { await refreshModels(); return publicSettings(); });
+  ipcMain.handle('calibrate-image-engine', async () => { await calibrateEngine(); imageEngine.installs(true); mediaStatus = await localStatus(); return publicSettings(); });
+  ipcMain.handle('new-pairing-pin', async () => { await refreshPairing(true); return publicSettings(); });
+  ipcMain.handle('install-image-engine', async (_e, dir?: string) => {
+    const script = path.join(paths.scripts, 'Setup-ImageEngine.ps1');
+    if (!fs.existsSync(script)) return { ok: false, message: 'Setup-ImageEngine.ps1 not found.' };
+    if (engineInstalling) return { ok: false, message: 'The image engine setup is already running.' };
+    const target = (dir && dir.trim()) || loadSettings().media.localEngineDir || paths.engines;
+    updateSettings({ media: { ...loadSettings().media, localEngineDir: target } });
+    engineInstalling = true; emit({ type: 'settings', payload: publicSettings() });
+    agent.logEntry({ kind: 'system', text: `🎨 Installing the local image engine (ComfyUI, calibrated for ${engineCal?.gpu ?? 'your GPU'}) into ${target} — about 4 GB; progress shows in the setup window.` });
+    const child = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, '-InstallDir', target], { windowsHide: false, detached: false, stdio: 'ignore' });
+    child.on('exit', async () => {
+      engineInstalling = false; imageEngine.installs(true); mediaStatus = await localStatus().catch(() => mediaStatus);
+      agent.logEntry({ kind: 'system', text: mediaStatus.installed ? '🎨 Local image engine installed and registered — it starts automatically when you ask for an image, and unloads from the GPU when idle.' : '🎨 The image engine setup closed before finishing — run it again any time from Settings → Media Studio.' });
+      emit({ type: 'settings', payload: publicSettings() });
+    });
+    return { ok: true, message: 'Image engine setup is running in its own window (about 4 GB download).' };
+  });
   ipcMain.on('hide', () => win?.hide());
   ipcMain.on('shutdown', () => shutdown('hud'));
   ipcMain.on('speaking-done', () => agent.speakingDone());
@@ -384,7 +448,7 @@ function registerIpc() {
 }
 
 async function applySettingsPatch(patch: Partial<Settings>): Promise<PublicSettings> {
-  const allowed: (keyof Settings)[] = ['provider', 'models', 'sttProvider', 'ttsProvider', 'ttsVoice', 'voice', 'wakeWord', 'pushToTalk', 'screenVision', 'cameraVision', 'language', 'hotkey', 'userName', 'location',
+  const allowed: (keyof Settings)[] = ['provider', 'models', 'sttProvider', 'ttsProvider', 'ttsVoice', 'voice', 'wakeWord', 'pushToTalk', 'screenVision', 'cameraVision', 'language', 'hotkey', 'userName', 'addressAs', 'location',
     'networkMode', 'thermalMode', 'ollamaKeepAlive', 'ollamaNumCtx', 'gpuUnloadTempC', 'media', 'remote', 'firstRunDone'];
   const clean: any = {};
   for (const k of allowed) if (k in patch) clean[k] = (patch as any)[k];
@@ -409,6 +473,8 @@ async function applySettingsPatch(patch: Partial<Settings>): Promise<PublicSetti
     await refreshModels().catch(() => {});
   }
   if (JSON.stringify(now.remote) !== prev.remote) await applyRemote();
+  if (clean.userName !== undefined || clean.addressAs !== undefined || clean.location !== undefined) saveProfileNote();
+  if (clean.media?.localEngineDir !== undefined) imageEngine.installs(true);
   const ps = publicSettings();
   emit({ type: 'settings', payload: ps });
   return ps;
@@ -458,6 +524,7 @@ async function shutdown(source: string) {
   scheduler.stop();
   await stt.stop();
   await tts.stop();
+  try { imageEngine.stop(); } catch { /* ignore */ }
   if (ollamaChild?.pid) { try { execFileSync('taskkill', ['/T', '/F', '/PID', String(ollamaChild.pid)], { windowsHide: true, stdio: 'ignore', timeout: 5000 }); } catch { /* ignore */ } }
   globalShortcut.unregisterAll();
   controlServer?.close();
@@ -484,6 +551,9 @@ app.whenReady().then(async () => {
   log.info(`S.A.M.M.I. ${VERSION} starting (pid ${process.pid}) capture=${CAPTURE_MODE}`);
   initVault();
   loadSettings();
+  saveProfileNote();
+  imageEngine.log = (m) => log.info(m);
+  imageEngine.extraDirs = () => [loadSettings().media.localEngineDir];
   // Allow mic / camera / screen for our own HUD only
   session.defaultSession.setPermissionRequestHandler((wc, perm, cb) => cb(wc.getURL().startsWith('file:') && ['media', 'display-capture', 'notifications', 'clipboard-read'].includes(perm)));
   session.defaultSession.setPermissionCheckHandler((wc, perm) => !!wc?.getURL().startsWith('file:') && ['media', 'display-capture', 'notifications', 'clipboard-read'].includes(perm));
@@ -503,6 +573,7 @@ app.whenReady().then(async () => {
     telemetry.start(1000);
     telemetry.on('telemetry', (t) => emit({ type: 'telemetry', payload: t }));
     await refreshModels().catch(() => {});
+    await calibrateEngine().catch(() => {});
     await runCaptureDemo(win!, emit, () => ({ ...publicSettings(), sttOnline: stt.installed() }), path.join(paths.guide, 'images'), { media: listMedia().find((m) => m.kind === 'video') ?? listMedia()[0] });
     shuttingDown = true;
     telemetry.stop();
@@ -543,6 +614,8 @@ app.whenReady().then(async () => {
   setTimeout(() => { if (tts.order('en')[0] === 'edge') tts.synth('Hi.', 'en', 'edge').catch(() => {}); }, 4000); // first neural sentence is slow cold → warm the path
   if (PACKAGED) await ensureOllama().catch(() => {});
   refreshModels().then(() => emit({ type: 'settings', payload: publicSettings() })).catch(() => {});
+  calibrateEngine().catch(() => {});
+  setInterval(() => { if (remote.running && !remote.pin) refreshPairing(true).catch(() => {}); }, 60_000);
   let bootChecks = 0;
   const boot = setInterval(() => { if (ollamaOnline || ++bootChecks > 12) return clearInterval(boot); refreshModels().then(() => emit({ type: 'settings', payload: publicSettings() })).catch(() => {}); }, 5000);
   setInterval(() => { refreshModels().then(() => emit({ type: 'settings', payload: publicSettings() })).catch(() => {}); }, 30000);

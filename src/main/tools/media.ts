@@ -3,9 +3,10 @@ import type { ToolDef } from './registry';
 import { loadSettings } from '../config';
 import { checkInternet } from '../modes';
 import { ollama } from '../providers/ollama';
-import { generateImage, generateVideo, listMedia, MediaEnv } from '../media';
+import { generateImage, generateVideo, listMedia, MediaEnv, MediaRefusal } from '../media';
 import { paths, ensureDir } from '../paths';
 
+const pickLine = (a: string[]) => a[Math.floor(Math.random() * a.length)];
 const ASPECT = { type: 'string', enum: ['1:1', '16:9', '9:16', '4:3', '3:4'], description: 'Aspect ratio' };
 const ENGINE = { type: 'string', enum: ['auto', 'local', 'cloud'], description: 'auto = follow Settings (local engine if running, else cloud); local = ComfyUI/Automatic1111/FFmpeg; cloud = online API' };
 
@@ -16,6 +17,7 @@ async function env(ctx: Parameters<ToolDef['run']>[1]): Promise<MediaEnv> {
     internet: s.networkMode === 'offline' ? false : await checkInternet(),
     note: ctx.note,
     signal: ctx.signal,
+    lang: ctx.lang,
     freeGpu: async () => {
       const names = await ollama.unloadAll().catch(() => [] as string[]);
       if (names.length) ctx.note(`Freed GPU memory for image generation (unloaded ${names.join(', ')}).`);
@@ -42,9 +44,17 @@ export const mediaTools: ToolDef[] = [
     describe: (a) => `Create image: "${String(a.prompt ?? '').slice(0, 90)}"${a.aspect ? ` (${a.aspect})` : ''}`,
     examples: ['Create an image of a cyberpunk Dhaka street at night', 'Generate a 16:9 wallpaper of a misty mountain lake, photorealistic', 'Ekta biral er chobi banao', 'Make a logo for a coffee shop called Bean There'],
     async run(a, ctx) {
-      const { item, how } = await generateImage(a, await env(ctx));
+      let out;
+      try { out = await generateImage(a, await env(ctx)); }
+      catch (e) { if (e instanceof MediaRefusal) return { ok: false, summary: `Refused by the content-safety rules (${e.reason}). Nothing was generated. Tell the user briefly and offer a tasteful alternative.`, say: e.say }; throw e; }
+      const { item, how } = out;
       ctx.media?.(item);
-      return { ok: true, summary: `Image created with ${item.engine} (${item.width}×${item.height}, ${how}). Saved to ${item.path}. It is shown in the Media Studio card in the activity log.`, say: `Here's your image, made with ${item.engine.split(' · ')[0]}. It's saved in your media folder.`, data: item };
+      const bn = ctx.lang === 'bn';
+      const sketch = how === 'offline sketch';
+      const say = sketch
+        ? (bn ? 'এখন কোনো AI ইমেজ ইঞ্জিন পাচ্ছি না, তাই একটা অফলাইন স্কেচ বানিয়ে দিলাম। Settings → Media Studio থেকে লোকাল ইঞ্জিন ইনস্টল করলে আসল ছবি পাবে।' : "No AI engine was reachable, so I sketched an offline concept card for now. Install the local engine in Settings, Media Studio, and I'll paint the real thing.")
+        : (bn ? 'নাও, তোমার ছবি রেডি — মিডিয়া ফোল্ডারে সেভ করে রেখেছি।' : pickLine([`Done — fresh off the ${how}. Take a look.`, `Here you go. Painted with ${item.engine.split(' · ')[0]}, and saved to your media folder.`, `Ready. Tell me if you want it moodier, brighter, or a different angle.`]));
+      return { ok: true, summary: `Image created with ${item.engine} (${item.width}×${item.height}, ${how}). Saved to ${item.path}. It is shown in the Media Studio card in the activity log.`, say, data: item };
     },
   },
   {
@@ -67,10 +77,17 @@ export const mediaTools: ToolDef[] = [
     describe: (a) => `Create ${a.seconds ?? loadSettings().media.videoSeconds}s video: "${String(a.prompt ?? '').slice(0, 90)}"`,
     examples: ['Generate a short video of waves crashing on a beach at sunset', 'Make a 10 second vertical video of a rocket launch', 'Create a storyboard video about a day in Dhaka'],
     async run(a, ctx) {
-      const { item, how } = await generateVideo(a, await env(ctx));
+      let out;
+      try { out = await generateVideo(a, await env(ctx)); }
+      catch (e) { if (e instanceof MediaRefusal) return { ok: false, summary: `Refused by the content-safety rules (${e.reason}). Nothing was generated.`, say: e.say }; throw e; }
+      const { item, how } = out;
       ctx.media?.(item);
-      const sb = how === 'storyboard' ? ' This is a storyboard video (still images with camera motion), because no local AI video model is set up; for true AI video add a cloud key or a ComfyUI video workflow in Settings → Media.' : '';
-      return { ok: true, summary: `Video created with ${item.engine} (${item.seconds ?? '?'} s). Saved to ${item.path}.${sb}`, say: how === 'storyboard' ? `Your storyboard video is ready. For true AI video, add a cloud video key or a ComfyUI video workflow in Settings.` : `Your ${item.seconds ?? ''} second video is ready, made with ${item.engine.split(' · ')[0]}.`, data: item };
+      const bn = ctx.lang === 'bn';
+      const sb = how === 'storyboard' ? ` This is a storyboard video (${item.engine.replace(/^Storyboard · /, '')} with camera motion and cross-fades); for true AI motion add a cloud video key or a ComfyUI video workflow in Settings → Media.` : '';
+      const say = how === 'storyboard'
+        ? (bn ? 'তোমার স্টোরিবোর্ড ভিডিও রেডি — ছবিগুলোতে ক্যামেরা মুভমেন্ট দিয়ে বানিয়েছি।' : `Your ${item.seconds ?? ''} second storyboard video is ready — ${item.engine.replace(/^Storyboard · /, '')}, with a slow cinematic drift.`)
+        : (bn ? 'ভিডিও রেডি!' : `Your ${item.seconds ?? ''} second video is ready, made with ${item.engine.split(' · ')[0]}. Roll it.`);
+      return { ok: true, summary: `Video created with ${item.engine} (${item.seconds ?? '?'} s). Saved to ${item.path}.${sb}`, say, data: item };
     },
   },
   {

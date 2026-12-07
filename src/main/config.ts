@@ -26,6 +26,8 @@ export interface Settings {
   controlPort: number;
   sttPort: number;
   userName: string;
+  /** How Sammy addresses the user, comma-separated — picked by mood (e.g. "Ahnaf, Boss, Babe"). */
+  addressAs: string;
   location: string; // for weather default
   watchdog: { cpuTempC: number; gpuTempC: number; ramPercent: number };
   routines: { thermalWatchdog: boolean; ramWatchdog: boolean; dailyBrief: boolean; dailyBriefTime: string };
@@ -79,6 +81,12 @@ export interface MediaSettings {
   height: number;
   steps: number;
   videoSeconds: number;
+  /** Start an installed ComfyUI / Forge automatically when an image is requested (and stop it when idle / on exit). */
+  autoStartLocal: boolean;
+  /** Use the free, key-less Pollinations engine online when no cloud key is configured. */
+  freeOnline: boolean;
+  /** Where Setup-ImageEngine.ps1 installed the local engine ('' = default Engines folder, plus C:\ and H:\ scan). */
+  localEngineDir: string;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -102,7 +110,8 @@ export const DEFAULT_SETTINGS: Settings = {
   ollamaUrl: 'http://127.0.0.1:11434',
   controlPort: 47823,
   sttPort: 47824,
-  userName: '',
+  userName: 'Ahnaf Khan Sadaf',
+  addressAs: 'Ahnaf, Boss, Babe',
   location: 'Dhaka',
   watchdog: { cpuTempC: 90, gpuTempC: 85, ramPercent: 92 },
   routines: { thermalWatchdog: true, ramWatchdog: true, dailyBrief: false, dailyBriefTime: '09:00' },
@@ -120,6 +129,7 @@ export const DEFAULT_SETTINGS: Settings = {
     videoModels: { gemini: 'veo-3.0-fast-generate-001', fal: 'fal-ai/ltx-video', replicate: 'minimax/video-01', luma: 'ray-2', runway: 'gen4_turbo' },
     negativePrompt: 'blurry, low quality, distorted, watermark, text artifacts',
     style: '', width: 1024, height: 1024, steps: 25, videoSeconds: 5,
+    autoStartLocal: true, freeOnline: true, localEngineDir: '',
   },
   remote: { enabled: false, port: 47825, key: '', allowApprovals: true },
   firstRunDone: false,
@@ -158,6 +168,8 @@ export function loadSettings(): Settings {
   if (existed && (file as any).firstRunDone === undefined) { current.firstRunDone = true; dirty = true; }
   // Upgrading from the old Windows-only voice: switch to the new husky neural pipeline (still falls back to Windows voices).
   if (existed && !(file as any).voice && current.ttsProvider === 'system') { current.ttsProvider = 'auto'; dirty = true; }
+  // Profile upgrade: an empty name from older versions becomes the owner's profile (editable in Settings → Voice & You).
+  if (existed && (file as any).addressAs === undefined) { if (!current.userName) current.userName = DEFAULT_SETTINGS.userName; dirty = true; }
   if (!current.remote.key) { current.remote.key = crypto.randomBytes(9).toString('base64url'); dirty = true; }
   if (dirty) saveSettings(current);
   return current;

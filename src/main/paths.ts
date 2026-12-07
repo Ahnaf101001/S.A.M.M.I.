@@ -38,6 +38,8 @@ export const paths = {
   venv: path.join(DATA, 'python', '.venv'),
   scripts: PACKAGED ? path.join(RESOURCES, 'scripts') : path.join(ROOT, 'scripts'),
   guide: PACKAGED ? path.join(RESOURCES, 'Guide') : path.resolve(ROOT, '..', 'Guide'),
+  /** Default home of the local image engine (Setup-ImageEngine.ps1 installs ComfyUI here). */
+  engines: PACKAGED ? path.join(DATA, 'Engines', 'ImageGen') : path.resolve(ROOT, '..', 'Engines', 'ImageGen'),
 };
 
 /** Used by tests to isolate the vault in a temp dir. */

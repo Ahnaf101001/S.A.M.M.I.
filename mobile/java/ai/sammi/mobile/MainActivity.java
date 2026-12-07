@@ -47,6 +47,9 @@ public class MainActivity extends Activity {
     private boolean ttsReady = false;
     private SharedPreferences prefs;
     private final ExecutorService pool = Executors.newFixedThreadPool(4);
+    /** sammi://pair?u=<pc url>&p=<pin> deep link waiting for the page to load (QR pairing). */
+    private String pendingLink = null;
+    private boolean pageReady = false;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -70,15 +73,30 @@ public class MainActivity extends Activity {
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {
                 Uri u = req.getUrl();
                 if ("file".equals(u.getScheme())) return false;
+                if ("sammi".equals(u.getScheme())) { deliverLink(u.toString()); return true; }
                 openExternal(u.toString());
                 return true;
             }
+            @Override
+            public void onPageFinished(WebView view, String url) { pageReady = true; if (pendingLink != null) { String l = pendingLink; pendingLink = null; deliverLink(l); } }
         });
         setContentView(web);
+        captureLink(getIntent());
         web.loadUrl("file:///android_asset/www/index.html");
 
         tts = new TextToSpeech(this, status -> ttsReady = status == TextToSpeech.SUCCESS);
     }
+
+    @Override
+    protected void onNewIntent(Intent intent) { super.onNewIntent(intent); setIntent(intent); captureLink(intent); if (pageReady && pendingLink != null) { String l = pendingLink; pendingLink = null; deliverLink(l); } }
+
+    private void captureLink(Intent intent) {
+        if (intent == null || intent.getData() == null) return;
+        Uri d = intent.getData();
+        if ("sammi".equals(d.getScheme())) pendingLink = d.toString();
+    }
+
+    private void deliverLink(String link) { js("window.__pairLink && window.__pairLink(" + JSONObject.quote(link) + ")"); }
 
     private void js(final String code) {
         runOnUiThread(() -> { if (web != null) web.evaluateJavascript(code, null); });

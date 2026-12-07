@@ -6,8 +6,8 @@ param(
   [string]$Sdk = "$env:LOCALAPPDATA\Android\Sdk",
   [string]$Jdk = 'C:\Program Files\Android\Android Studio\jbr',
   [string]$Platform = 'android-35',
-  [string]$VersionName = '1.1.0',
-  [int]$VersionCode = 2
+  [string]$VersionName = '1.2.0',
+  [int]$VersionCode = 3
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing

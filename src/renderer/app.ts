@@ -362,6 +362,19 @@ function syncSettings() {
   val('set-negative', s.media.negativePrompt); val('set-style', s.media.style);
   $('media-dir').textContent = s.mediaDir;
   $('mkey-status').textContent = s.mediaKeys[$<HTMLSelectElement>('mkey-provider').value] ? '✓ saved' : '';
+  const kindLabel: Record<string, string> = { comfyui: 'ComfyUI', forge: 'Forge', a1111: 'Automatic1111' };
+  $('engine-status').textContent = s.media.installing ? '… installing (see the setup window)'
+    : ms.comfyui || ms.a1111 ? `● running${ms.engineKind ? ' · ' + kindLabel[ms.engineKind] : ''}`
+    : ms.installed ? `● installed · ${kindLabel[ms.engineKind ?? 'comfyui'] ?? ms.engineKind} (starts on demand)` : '○ not installed — free online + offline sketch still work';
+  $('btn-install-engine').textContent = ms.installed ? '⚡ Re-calibrate / Repair Local Image Engine' : '⚡ Install & Calibrate Local Image Engine';
+  ($('btn-install-engine') as HTMLButtonElement).disabled = !!s.media.installing;
+  val('set-enginedir', s.media.localEngineDir || s.media.defaultEngineDir);
+  $<HTMLInputElement>('set-enginedir').title = ms.engineDir ? 'Detected install: ' + ms.engineDir : 'Where ComfyUI will be installed (about 6–9 GB)';
+  const cal = s.media.calibration;
+  $('engine-cal').textContent = cal ? `${cal.gpu} · ${(cal.vramMB / 1024).toFixed(1)} GB VRAM · ${cal.ramGB} GB RAM → ${cal.profile} profile · ${cal.checkpoint.replace(/\.safetensors$/, '')} · ${cal.width}px · ${cal.steps} steps · ${cal.flags.filter((f) => /vram|fp16|cpu|smart/.test(f)).join(' ')}` : 'Detecting GPU…';
+  const ta = $('tg-autostart'); ta.classList.toggle('on', s.media.autoStartLocal); ta.querySelector('span')!.textContent = s.media.autoStartLocal ? 'On' : 'Off';
+  const tf = $('tg-freeonline'); tf.classList.toggle('on', s.media.freeOnline); tf.querySelector('span')!.textContent = s.media.freeOnline ? 'On' : 'Off';
+  val('set-name', s.userName); val('set-address', s.addressAs); val('set-location', s.location);
   // voice tab
   $('voice-status').textContent = (s.voiceInstalled ? (s.sttOnline ? 'Whisper ● running' : 'Whisper ● installed') : 'Whisper ○ missing') + ' · ' + ({ missing: 'Kokoro ○ missing', off: 'Kokoro ● installed', loading: 'Kokoro … loading', ready: 'Kokoro ● ready', error: 'Kokoro ✕ error' } as Record<string, string>)[s.ttsStatus.kokoro];
   $('tts-status').textContent = s.ttsStatus.order.length ? '→ ' + s.ttsStatus.order.join(' › ') + ' › windows' : '→ windows';
@@ -375,6 +388,10 @@ function syncSettings() {
   val('set-remoteport', s.remote.port);
   $('remote-key').textContent = s.remote.key;
   $('remote-addrs').innerHTML = s.remote.addresses.length ? s.remote.addresses.map((a) => `http://${a}:${s.remote.port}`).join('<br>') : 'No network connection';
+  $('pair-card').classList.toggle('hidden', !s.remote.enabled || !s.remote.qr);
+  if (s.remote.qr) $<HTMLImageElement>('remote-qr').src = s.remote.qr;
+  $('remote-pin').textContent = s.remote.pin ?? '------';
+  $('pin-expiry').textContent = s.remote.pinExpiresAt ? `· valid until ${new Date(s.remote.pinExpiresAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : '';
   if (!s.firstRunDone && !CAPTURE && !wizardShown) openWizard();
   setToggle('tg-wake', s.wakeWord); setToggle('tg-screen', s.screenVision); setToggle('tg-camera', s.cameraVision);
   $<HTMLSelectElement>('sel-provider').value = s.provider;
@@ -447,6 +464,12 @@ $('mkey-save').addEventListener('click', async (e) => {
   settings = await bridge.setApiKey(p, inp.value.trim()); inp.value = ''; syncSettings(); toast(`${p} key saved to .env`);
 });
 $('btn-media-folder').addEventListener('click', (e) => { e.preventDefault(); bridge.openMediaFolder(); });
+$('btn-install-engine').addEventListener('click', async (e) => { e.preventDefault(); const r = await bridge.installImageEngine($<HTMLInputElement>('set-enginedir').value.trim()); toast(r.message); });
+$('btn-calibrate').addEventListener('click', async (e) => { e.preventDefault(); settings = await bridge.calibrateImageEngine(); syncSettings(); toast(settings.media.calibration ? `Calibrated: ${settings.media.calibration.profile} profile for ${settings.media.calibration.gpu}` : 'No GPU detected — CPU profile'); });
+$<HTMLInputElement>('set-enginedir').addEventListener('change', (e) => mediaPatch({ localEngineDir: (e.target as HTMLInputElement).value.trim() }));
+$('tg-autostart').addEventListener('click', (e) => { e.preventDefault(); mediaPatch({ autoStartLocal: !settings!.media.autoStartLocal }); });
+$('tg-freeonline').addEventListener('click', (e) => { e.preventDefault(); mediaPatch({ freeOnline: !settings!.media.freeOnline }); });
+$<HTMLInputElement>('set-address').addEventListener('change', (e) => applySettings({ addressAs: (e.target as HTMLInputElement).value }));
 
 // ---- voice engine
 $('btn-install-voice').addEventListener('click', async (e) => { e.preventDefault(); const r = await bridge.installVoice(); toast(r.message); });
@@ -455,7 +478,8 @@ $('btn-install-voice').addEventListener('click', async (e) => { e.preventDefault
 $('tg-remote').addEventListener('click', (e) => { e.preventDefault(); applySettings({ remote: { ...settings!.remote, enabled: !settings!.remote.enabled } }); });
 $('tg-remote-approve').addEventListener('click', (e) => { e.preventDefault(); applySettings({ remote: { ...settings!.remote, allowApprovals: !settings!.remote.allowApprovals } }); });
 $<HTMLInputElement>('set-remoteport').addEventListener('change', (e) => applySettings({ remote: { ...settings!.remote, port: Number((e.target as HTMLInputElement).value) || 47825 } }));
-$('btn-remote-key').addEventListener('click', async (e) => { e.preventDefault(); settings = await bridge.regenerateRemoteKey(); syncSettings(); toast('New access key — re-enter it in the phone app'); });
+$('btn-remote-key').addEventListener('click', async (e) => { e.preventDefault(); settings = await bridge.regenerateRemoteKey(); syncSettings(); toast('New access key — pair the phone again (QR or PIN)'); });
+$('btn-remote-pin').addEventListener('click', async (e) => { e.preventDefault(); settings = await bridge.newPairingPin(); syncSettings(); toast('New pairing PIN'); });
 
 // ------------------------------------------------------------------ first-run wizard
 let wizardShown = false;

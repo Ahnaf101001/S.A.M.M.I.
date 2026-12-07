@@ -29,6 +29,13 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <!-- QR pairing: sammi://pair?u=<pc url>&p=<pin> (from the PC pairing page or a QR scanner) -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="sammi" android:host="pair" />
+            </intent-filter>
         </activity>
     </application>
 </manifest>

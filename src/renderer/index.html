@@ -185,11 +185,21 @@
         <div class="tab-pane hidden grid grid-cols-2 gap-x-6 gap-y-4 text-[13px]" data-pane="media">
           <label class="field col-span-2"><span>Media engine <em id="media-status"></em></span>
             <div class="seg" id="seg-media">
-              <button data-v="auto">Auto <small>local engine if running, else cloud</small></button>
-              <button data-v="local">Offline Local <small>ComfyUI · Automatic1111 · FFmpeg</small></button>
-              <button data-v="cloud">Online Cloud <small>OpenAI · Imagen/Veo · Stability · fal · Replicate · Luma · Runway</small></button>
+              <button data-v="auto">Auto <small>local engine → cloud key → free online → offline sketch</small></button>
+              <button data-v="local">Offline Local <small>ComfyUI · Forge · Automatic1111 · FFmpeg</small></button>
+              <button data-v="cloud">Online Cloud <small>free Pollinations · OpenAI · Imagen/Veo · Stability · fal · Replicate · Luma · Runway</small></button>
             </div>
           </label>
+          <div class="field col-span-2"><span>Local image engine <em id="engine-status"></em></span>
+            <div class="flex flex-wrap items-center gap-2">
+              <button id="btn-install-engine" class="primary-btn">⚡ Install &amp; Calibrate Local Image Engine</button>
+              <button id="btn-calibrate" class="ghost-btn">Detect GPU</button>
+              <input id="set-enginedir" class="text-in flex-1 min-w-[220px]" placeholder="Install folder" title="Where ComfyUI is installed (about 6–9 GB)" />
+            </div>
+            <div id="engine-cal" class="mt-1 font-mono text-[11px] leading-snug text-slate-400"></div>
+          </div>
+          <label class="field"><span>Auto-start local engine</span><button id="tg-autostart" class="toggle"><i></i><span>On</span></button></label>
+          <label class="field"><span>Free online engine (no key)</span><button id="tg-freeonline" class="toggle"><i></i><span>On</span></button></label>
           <label class="field"><span>Local image engine</span><select id="set-localimage" class="select w-full"><option value="auto">Auto (ComfyUI, then Automatic1111)</option><option value="comfyui">ComfyUI</option><option value="a1111">Automatic1111 / Forge</option></select></label>
           <label class="field"><span>ComfyUI URL</span><input id="set-comfyurl" class="text-in" placeholder="http://127.0.0.1:8188" /></label>
           <label class="field"><span>Automatic1111 URL (start with --api)</span><input id="set-a1111url" class="text-in" placeholder="http://127.0.0.1:7860" /></label>
@@ -218,7 +228,8 @@
           <label class="field"><span>Rate <em id="rate-val" class="font-mono"></em></span><input id="set-rate" type="range" min="-30" max="30" step="1" class="range" /></label>
           <div class="field col-span-2"><span>Preview</span><div class="flex items-center gap-3"><button id="btn-tts-preview" class="primary-btn">▶ Test Sammy's Voice</button><button id="btn-tts-preview-bn" class="ghost-btn">▶ বাংলা</button><button id="btn-tts-reset" class="ghost-btn">Husky defaults</button><span id="tts-engine-used" class="text-[12px] text-slate-400"></span></div></div>
           <label class="field col-span-2"><span>ElevenLabs API key <em id="key-eleven-status"></em></span><div class="flex gap-2"><input id="key-eleven" type="password" class="text-in" placeholder="xi-… (optional — premium voice)" /><button id="btn-key-eleven" class="ghost-btn">Save</button></div></label>          <label class="field"><span>Language</span><select id="set-lang" class="select w-full"><option value="auto">Auto-detect (English / বাংলা / Banglish)</option><option value="en">English</option><option value="bn">বাংলা</option></select></label>
-          <label class="field"><span>Your name</span><input id="set-name" class="text-in" placeholder="optional" /></label>
+          <label class="field"><span>Your name</span><input id="set-name" class="text-in" placeholder="Ahnaf Khan Sadaf" /></label>
+          <label class="field"><span>Sammy calls you <em class="text-slate-500">(by mood)</em></span><input id="set-address" class="text-in" placeholder="Ahnaf, Boss, Babe" /></label>
           <label class="field"><span>Home city (weather)</span><input id="set-location" class="text-in" placeholder="Dhaka" /></label>
           <label class="field"><span>Summon hotkey</span><input id="set-hotkey" class="text-in" placeholder="Alt+Space" /></label>
           <div class="field"><span>Offline voice engines <em id="voice-status"></em></span><button id="btn-install-voice" class="ghost-btn">Install / repair Whisper + Kokoro</button></div>
@@ -226,7 +237,18 @@
 
         <!-- Companion phone app -->
         <div class="tab-pane hidden grid grid-cols-2 gap-x-6 gap-y-4 text-[13px]" data-pane="remote">
-          <div class="field col-span-2"><span>S.A.M.M.I. Mobile &amp; PC Remote</span><div class="text-[12px] leading-snug text-slate-400">Install <b>S.A.M.M.I.apk</b> on your Android phone, then enter one of the addresses below and the access key. The phone can chat, see live telemetry, browse your Media Studio gallery and approve Tier-2 actions. Off by default; the API only accepts requests that carry the key.</div></div>
+          <div class="field col-span-2"><span>S.A.M.M.I. Mobile &amp; PC Remote</span><div class="text-[12px] leading-snug text-slate-400">Install <b>S.A.M.M.I.apk</b> on your Android phone, turn Phone access on, then <b>scan the QR code</b> with the phone camera (or type the address + PIN in the app). The phone can chat by voice or text, watch live telemetry, view this screen, create and browse images/videos, and approve Tier-2 actions. Off by default; every call needs the key.</div></div>
+          <div id="pair-card" class="field col-span-2 hidden"><span>Pair your phone <em id="pin-expiry"></em></span>
+            <div class="flex items-center gap-5">
+              <img id="remote-qr" alt="Pairing QR code" class="h-[150px] w-[150px] rounded-lg bg-cyan-50 p-1" />
+              <div class="space-y-2">
+                <div class="text-[12px] text-slate-400">PIN</div>
+                <div id="remote-pin" class="font-mono text-[30px] tracking-[0.3em] text-amber-200">------</div>
+                <button id="btn-remote-pin" class="ghost-btn">New PIN</button>
+                <div class="text-[11px] text-slate-500">One-time, expires in 10 min. Scan → the app pairs itself.</div>
+              </div>
+            </div>
+          </div>
           <label class="field"><span>Phone access</span><button id="tg-remote" class="toggle"><i></i><span>Disabled</span></button></label>
           <label class="field"><span>Port</span><input id="set-remoteport" type="number" min="1024" max="65535" class="text-in" /></label>
           <div class="field col-span-2"><span>Address(es) for the phone</span><div id="remote-addrs" class="font-mono text-[12px] text-cyan-200"></div></div>

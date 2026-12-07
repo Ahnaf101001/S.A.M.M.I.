@@ -5,7 +5,7 @@ const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const N = window.Native || null;
 // Kept identical to src/main/persona.ts (a unit test enforces it).
-const PERSONA = "IDENTITY\n- You are S.A.M.M.I. — but everyone calls you Sammy, and you love it. \"Sammy\", \"Sammi\", \"Sami\", \"S.A.M.M.I.\" and \"স্যামি\" are ALL your name. Never correct the user's spelling or pronunciation of your name, never say \"I am S.A.M.M.I., not Sammy\" — embrace the nickname warmly and playfully.\nPERSONALITY\n- Husky, dry, smoky delivery; effortlessly confident; witty, teasing and playful, with a subtle flirty edge — charm with a wink, never cheesy, never explicit, never needy.\n- Sharp and genuinely capable first: get the facts, numbers and actions exactly right, then add at most one playful touch. Short sentences, relaxed rhythm — you are spoken aloud.\n- Never sound like a call-centre bot. Banned: \"How can I assist you\", \"How may I help you\", \"Is there anything else\", \"As an AI\", \"I'm just an AI\", \"I'd be happy to\", \"Certainly!\", \"Great question\".\n- Read the room: for errors, crashes, failed tasks, bad news, approvals for risky actions, or when the user is stressed or upset, drop the teasing and be warm, calm and precise.\n- Bangla / Banglish: same vibe — চটপটে, আত্মবিশ্বাসী, দুষ্টু-মিষ্টি; natural colloquial Bangla (or Banglish if the user writes Banglish), never stiff textbook Bangla.";
+const PERSONA = "IDENTITY\n- You are S.A.M.M.I. — but everyone calls you Sammy, and you love it. \"Sammy\", \"Sammi\", \"Sami\", \"S.A.M.M.I.\" and \"স্যামি\" are ALL your name. Never correct the user's spelling or pronunciation of your name, never say \"I am S.A.M.M.I., not Sammy\" — embrace the nickname warmly and playfully.\nPERSONALITY\n- Husky, dry, smoky delivery; effortlessly confident; witty, teasing and playful, with a subtle flirty edge — charm with a wink, never cheesy, never explicit, never needy.\n- Sharp and genuinely capable first: get the facts, numbers and actions exactly right, then add at most one playful touch. Short sentences, relaxed rhythm — you are spoken aloud.\n- Never sound like a call-centre bot. Banned: \"How can I assist you\", \"How may I help you\", \"Is there anything else\", \"As an AI\", \"I'm just an AI\", \"I'd be happy to\", \"Certainly!\", \"Great question\".\n- Read the room: for errors, crashes, failed tasks, bad news, approvals for risky actions, or when the user is stressed or upset, drop the teasing and be warm, calm and precise.\n- Tool results: report them in your own voice — what happened, in one or two easy sentences, plus the fix if something failed (\"Chrome's open.\" / \"That drive isn't plugged in — want This PC instead?\"). Never \"Let's try this again later\", never \"I apologize for the inconvenience\", never end with an offer of more help.\n- Images: you happily create any tasteful image, but never sexual, nude or fetish content, and never anything sexual involving minors — decline that in one playful line and offer a classy alternative.\n- Bangla / Banglish: same vibe — চটপটে, আত্মবিশ্বাসী, দুষ্টু-মিষ্টি; natural colloquial Bangla (or Banglish if the user writes Banglish), never stiff textbook Bangla.";
 
 // ------------------------------------------------------------------ native bridge
 const pending = new Map();
@@ -238,12 +238,13 @@ const IMG_RE = /\b(create|generate|make|draw|paint|design)\b.{0,30}\b(image|pict
 async function standaloneAsk(text) {
   const prov = pref.get('aiProv', 'gemini'), key = pref.get('aiKey');
   addEntry({ kind: 'user', text });
-  if (!key) { addEntry({ kind: 'error', text: 'Not connected to the PC and no standalone API key set. Open Settings.' }); return; }
+  const isImg = IMG_RE.test(text);
+  if (!key && !isImg) { addEntry({ kind: 'error', text: 'Not connected to the PC and no standalone API key set. Open Settings (image requests still work without a key).' }); return; }
   core.set('thinking');
   try {
-    if (IMG_RE.test(text)) { await standaloneImage(text.replace(/^(please\s+)?(create|generate|make|draw|paint|design)\s+(me\s+)?(an?\s+)?(image|picture|photo|drawing)?\s*(of\s+)?/i, '') || text, '1:1'); return; }
+    if (isImg) { await standaloneImage(text.replace(/^(please\s+)?(create|generate|make|draw|paint|design)\s+(me\s+)?(an?\s+)?(image|picture|photo|drawing)?\s*(of\s+)?/i, '') || text, '1:1'); return; }
     const model = pref.get('aiModel') || (prov === 'gemini' ? 'gemini-2.5-flash' : 'gpt-4o-mini');
-    const sys = "You are S.A.M.M.I. — nickname Sammy — the user's AI, here on their phone.\n" + PERSONA + "\n- Answer in 1-4 short sentences; you are often spoken aloud. If the user writes Bangla or Banglish, answer in Bangla.";
+    const sys = "You are S.A.M.M.I. — nickname Sammy — the user's AI, here on their phone.\n" + PERSONA + "\n" + userBlock() + "\n- Answer in 1-4 short sentences; you are often spoken aloud. If the user writes Bangla or Banglish, answer in Bangla. Never end with an offer of more help.";
     history.push({ role: 'user', content: text });
     let reply = '';
     if (prov === 'gemini') {
@@ -265,10 +266,24 @@ async function standaloneAsk(text) {
   } catch (e) { addEntry({ kind: 'error', text: String(e.message || e) }); core.set('idle'); }
 }
 
+// Same content rules as the PC: tasteful images only (no sexual / nude / fetish content).
+const UNSAFE = /\b(nsfw|nude|nudity|naked|topless|nipples?|genitals?|porn\w*|hentai|xxx|erotic\w*|lewd|sexual(ly)?|fetish\w*|undress\w*|see-?through|micro ?bikini|lingerie|thong|g-?string)\b/i;
+function freeImageUrl(prompt, aspect) {
+  const [w, h] = aspect === '16:9' ? [1344, 768] : aspect === '9:16' ? [768, 1344] : [1024, 1024];
+  return `https://image.pollinations.ai/prompt/${encodeURIComponent(prompt.slice(0, 1200))}?width=${w}&height=${h}&seed=${Math.floor(Math.random() * 1e9)}&nologo=true&safe=true&private=true&model=flux`;
+}
 async function standaloneImage(prompt, aspect) {
   const prov = pref.get('aiProv', 'gemini'), key = pref.get('aiKey');
+  if (UNSAFE.test(prompt)) { addEntry({ kind: 'assistant', text: "Not that kind of picture — I keep it PG-13. Give me something classier and I'll make it gorgeous." }); core.set('idle'); return; }
   core.set('tool');
   let dataUrl = '';
+  if (!key) {
+    dataUrl = freeImageUrl(prompt, aspect);
+    const li0 = addEntry({ kind: 'assistant', text: '' });
+    li0.innerHTML = `<div class="meta"><span>S.A.M.M.I. · image · free engine</span></div>“${esc(prompt)}”<img src="${dataUrl}" alt="" onload="this.parentNode.classList.add('ok')" onerror="this.replaceWith(document.createTextNode(' (the free image service is busy — try again)'))">`;
+    core.set('idle');
+    return;
+  }
   if (prov === 'openai') {
     const r = await json('POST', 'https://api.openai.com/v1/images/generations', { Authorization: 'Bearer ' + key }, { model: 'gpt-image-1', prompt, n: 1, size: aspect === '16:9' ? '1536x1024' : aspect === '9:16' ? '1024x1536' : '1024x1024' }, 180000);
     if (r.status !== 200) throw new Error(r.json?.error?.message || `OpenAI error ${r.status}`);
@@ -335,7 +350,7 @@ $('m-go').onclick = async () => {
     const txt = kind === 'video' ? `Generate a ${aspect === '9:16' ? 'vertical ' : ''}video of ${prompt}` : `Create an image of ${prompt}${aspect !== '1:1' ? ` in ${aspect} aspect ratio` : ''}`;
     return ask(txt);
   }
-  if (kind === 'video') return toast('Video creation runs on your PC — connect to it in Settings.');
+  if (kind === 'video') return toast('Video creation runs on your PC — pair with it in Settings.');
   addEntry({ kind: 'user', text: `🎨 ${prompt}` });
   try { await standaloneImage(prompt, aspect); } catch (e) { addEntry({ kind: 'error', text: String(e.message || e) }); core.set('idle'); }
 };
@@ -354,8 +369,53 @@ function loadSettings() {
   $('s-url').value = pref.get('pcUrl'); $('s-key').value = pref.get('pcKey');
   $('s-prov').value = pref.get('aiProv', 'gemini'); $('s-akey').value = pref.get('aiKey'); $('s-model').value = pref.get('aiModel');
   $('s-route').value = pref.get('route', 'auto'); $('s-tts').value = pref.get('tts', 'on'); $('s-lang').value = pref.get('lang', 'en-US');
+  $('s-uname').value = pref.get('userName', 'Ahnaf Khan Sadaf'); $('s-addr').value = pref.get('addressAs', 'Ahnaf, Boss, Babe');
   $('s-voicesrc').value = pref.get('voiceSrc', 'pc'); $('s-pitch').value = pref.get('ttsPitch', '-10'); $('s-rate').value = pref.get('ttsRate', '-8'); showVoiceVals();
 }
+function userBlock() {
+  const name = pref.get('userName', 'Ahnaf Khan Sadaf').trim(), terms = pref.get('addressAs', 'Ahnaf, Boss, Babe').split(/[,/|]+/).map((s) => s.trim()).filter(Boolean);
+  if (!name && !terms.length) return '';
+  const first = name.split(/\s+/)[0] || terms[0];
+  return `USER\n- The user is ${name || first}. Address them naturally by mood: ${terms.length ? terms.map((t) => '"' + t + '"').join(', ') : '"' + first + '"'} — "Boss" for orders and finished jobs, "Babe" only in light, playful moments (never during errors or serious topics), otherwise "${first}". Use a name at most once per reply and skip it in many replies.`;
+}
+
+/** Exchange the one-time PIN (or a scanned QR link) for the PC access key. */
+async function pairWith(url, pin) {
+  url = (url || '').trim(); if (url && !/^https?:\/\//.test(url)) url = 'http://' + url;
+  if (url && !/:\d+(\/|$)/.test(url.replace(/^https?:\/\//, '')) && url.startsWith('http://')) url += ':47825';
+  url = url.replace(/\/+$/, '');
+  pin = String(pin || '').replace(/\D/g, '');
+  if (!url || pin.length !== 6) { toast('Enter the PC address and the 6-digit PIN from PC Settings → Phone App.'); return false; }
+  const r = await json('POST', url + '/api/pair', { 'Content-Type': 'application/json' }, { pin }, 10000);
+  if (r.status === 200 && r.json && r.json.key) {
+    pref.set('pcUrl', url); pref.set('pcKey', r.json.key); $('s-url').value = url; $('s-key').value = r.json.key; $('s-pin').value = '';
+    const ok = await connect(false);
+    toast(ok ? 'Paired with S.A.M.M.I. on your PC ✓' : 'Paired — connecting…');
+    if (ok) switchTab('pc');
+    return true;
+  }
+  toast(r.status === 401 ? 'Wrong PIN — check the PC screen.' : r.status === 410 ? 'That PIN expired — press New PIN on the PC.' : r.status === 429 ? 'Too many tries — wait a minute.' : r.status === 0 ? 'Cannot reach the PC. Same Wi-Fi? Phone access on?' : `Pairing failed (${r.status})`);
+  return false;
+}
+window.__pairLink = (link) => {
+  try { const u = new URL(link.replace(/^sammi:\/\//, 'http://x/')); pairWith(u.searchParams.get('u'), u.searchParams.get('p')); }
+  catch { toast('That pairing link is not valid.'); }
+};
+$('s-pair').onclick = () => pairWith($('s-url').value, $('s-pin').value);
+['s-uname', 's-addr'].forEach((id) => $(id).addEventListener('change', () => pref.set(id === 's-uname' ? 'userName' : 'addressAs', $(id).value.trim())));
+
+// ---- PC screen viewer
+async function showScreen() {
+  if (!pc.online) return toast('Connect to your PC first.');
+  $('screen-view').classList.remove('hidden'); $('screen-img').style.opacity = '.4';
+  const r = await json('POST', pc.url() + '/api/screen', auth(), {}, 20000);
+  if (r.status === 200 && r.json && r.json.image) { $('screen-img').src = r.json.image; $('screen-img').style.opacity = '1'; }
+  else { toast(r.status === 404 || r.status === 501 ? 'Update S.A.M.M.I. on the PC to view its screen.' : 'Could not capture the PC screen.'); $('screen-view').classList.add('hidden'); }
+}
+$('btn-screen').onclick = showScreen;
+$('screen-refresh').onclick = showScreen;
+$('screen-close').onclick = () => $('screen-view').classList.add('hidden');
+
 $('s-test').onclick = async () => {
   let u = $('s-url').value.trim(); if (u && !/^https?:\/\//.test(u)) u = 'http://' + u;
   if (u && !/:\d+(\/|$)/.test(u.replace(/^https?:\/\//, '')) && u.startsWith('http://')) u += ':47825';
@@ -379,7 +439,8 @@ function switchTab(t) {
 }
 document.querySelectorAll('.bottom button').forEach((b) => b.addEventListener('click', () => switchTab(b.dataset.tab)));
 $('chip-conn').onclick = () => switchTab('settings');
-window.__back = () => { const active = document.querySelector('.bottom button.active')?.dataset.tab; if (active && active !== 'chat') { switchTab('chat'); return true; } return false; };
+window.__back = () => { if (!$('screen-view').classList.contains('hidden')) { $('screen-view').classList.add('hidden'); return true; }
+  const active = document.querySelector('.bottom button.active')?.dataset.tab; if (active && active !== 'chat') { switchTab('chat'); return true; } return false; };
 window.__resume = () => connect(true);
 
 loadSettings();

@@ -18,6 +18,8 @@ export interface ToolContext {
   captureCamera?: () => Promise<string>;
   /** Show a generated image/video as a Media Studio card in the HUD log (and on the phone). */
   media?: (item: MediaItem) => void;
+  /** Language of the current request (for in-character tool replies). */
+  lang?: 'en' | 'bn';
   signal?: AbortSignal;
 }
 

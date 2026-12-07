@@ -19,6 +19,33 @@ async function jsonOrThrow(r: Response, label: string) {
 const openaiSize = (a: Aspect) => (a === '16:9' || a === '4:3' ? '1536x1024' : a === '9:16' || a === '3:4' ? '1024x1536' : '1024x1024');
 const falImageSize = (a: Aspect) => ({ '1:1': 'square_hd', '16:9': 'landscape_16_9', '9:16': 'portrait_16_9', '4:3': 'landscape_4_3', '3:4': 'portrait_4_3' } as const)[a];
 
+// ================================================================== zero-key public engine
+/** Pollinations.ai public text-to-image endpoint (no account, no key; safe=true keeps their NSFW filter on). */
+export function pollinationsUrl(r: Pick<ImageRequest, 'prompt' | 'negative' | 'width' | 'height' | 'seed'>, model = 'flux') {
+  const w = Math.min(1440, Math.max(256, r.width)), h = Math.min(1440, Math.max(256, r.height));
+  const q = new URLSearchParams({ width: String(w), height: String(h), seed: String(r.seed % 2147483647), nologo: 'true', safe: 'true', private: 'true', model });
+  if (r.negative) q.set('negative_prompt', r.negative.slice(0, 300));
+  return `https://image.pollinations.ai/prompt/${encodeURIComponent(r.prompt.slice(0, 1500))}?${q}`;
+}
+
+export async function freeImage(r: ImageRequest, signal?: AbortSignal): Promise<MediaResult> {
+  let lastErr = '';
+  for (const model of ['flux', 'turbo']) {
+    try {
+      const ac = new AbortController();
+      const t = setTimeout(() => ac.abort(), 120_000);
+      signal?.addEventListener('abort', () => ac.abort(), { once: true });
+      const res = await fetch(pollinationsUrl(r, model), { signal: ac.signal, headers: { 'User-Agent': 'SAMMI-Desktop' } }).finally(() => clearTimeout(t));
+      const mime = res.headers.get('content-type');
+      if (!res.ok || !/^image\//.test(mime ?? '')) { lastErr = `HTTP ${res.status}`; continue; }
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length < 2000) { lastErr = 'empty image'; continue; }
+      return { buf, ext: extFromMime(mime, 'jpg'), engine: `Pollinations ${model} (free)`, width: r.width, height: r.height };
+    } catch (e: any) { if (signal?.aborted) throw e; lastErr = e?.message ?? String(e); }
+  }
+  throw new Error('the free online image service is busy (' + lastErr + ')');
+}
+
 // ================================================================== images
 export async function cloudImage(p: CloudImage, r: ImageRequest, o: Opts): Promise<MediaResult> {
   switch (p) {

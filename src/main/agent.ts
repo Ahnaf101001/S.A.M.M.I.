@@ -5,7 +5,7 @@ import type { ToolRegistry, ToolContext, ToolResult, ToolDef } from './tools/reg
 import { resolveProvider, classifyIntent, toolAllowed, Availability, Intent } from './modes';
 import { ApprovalGate } from './approval';
 import { routeIntent } from './router';
-import { PERSONA, nameBanter, polish, isCloser } from './persona';
+import { PERSONA, nameBanter, polish, isCloser, userBlock, addressTerms } from './persona';
 import { detectLang, parseConfirmation } from './lang';
 import { loadSettings, getKey } from './config';
 import { getProvider, ollama, ChatMessage, ToolsUnsupportedError, ToolCall } from './providers';
@@ -82,6 +82,8 @@ export class Agent {
   /** Provider chosen for the request in flight (Offline · Hybrid · Online policy). */
   private active: ProviderId = 'ollama';
   lastRoute = '';
+  /** Language of the request in flight (tools phrase their replies in it). */
+  private curLang: Lang = 'en';
 
   constructor(private d: AgentDeps) {
     d.gate.on('request', (req) => {
@@ -151,12 +153,13 @@ export class Agent {
     this.abort = ac;
     this.d.emit({ type: 'stop-speaking', payload: null });
     this.logEntry({ kind: 'user', text: (source === 'voice' ? '🎙 ' : '') + text, lang });
+    this.curLang = lang;
     this.setState('thinking');
     const t0 = Date.now();
 
     try {
       // Pure name banter ("You're Sammy", "Hey Sammi!", "Who are you?") — answer instantly, in character.
-      const banter = nameBanter(text, lang);
+      const banter = nameBanter(text, lang, addressTerms(loadSettings().userName, loadSettings().addressAs));
       if (banter) { this.reply(banter, lang, t0, text); return; }
       const route = routeIntent(text);
       if (route) {
@@ -164,7 +167,8 @@ export class Agent {
         const res = await this.executeTool(route.tool, route.args, ac.signal);
         if (ac.signal.aborted) return;
         if (route.respond === 'direct' || !(await this.llmAvailable(text))) {
-          const reply = lang === 'bn' && res.ok && ACK_BN[route.tool] ? ACK_BN[route.tool] : res.say ?? res.summary;
+          const reply = lang === 'bn' && res.ok && ACK_BN[route.tool] ? ACK_BN[route.tool]
+            : res.say ?? (res.ok ? res.summary : `That didn't work — ${res.summary.replace(/^\w+ failed:\s*/, '').replace(/\.$/, '')}.`);
           this.reply(reply, lang, t0, text);
         } else {
           await this.answerWithContext(text, lang, route.tool, res, ac, t0);
@@ -234,6 +238,7 @@ export class Agent {
       captureScreen: this.d.captureScreen,
       captureCamera: this.d.captureCamera,
       media: (item: MediaItem) => { this.logEntry({ kind: 'system', text: item.prompt, tool: item.kind === 'video' ? 'Media Studio · video' : 'Media Studio · image', media: item }); },
+      lang: this.curLang,
       signal,
     };
     let timeout: NodeJS.Timeout | undefined;
@@ -289,15 +294,17 @@ export class Agent {
     const now = new Date();
     return `You are S.A.M.M.I. (Smart Autonomous Multimodal Machine Intelligence) — nickname Sammy — a fast, capable, voice-first AI that runs the user's Windows PC.
 ${PERSONA}
-Current time: ${now.toLocaleString()} (${Intl.DateTimeFormat().resolvedOptions().timeZone}). ${s.userName ? `User's name: ${s.userName}.` : ''} Home location: ${s.location}.
+${userBlock(s.userName, s.addressAs)}
+Current time: ${now.toLocaleString()} (${Intl.DateTimeFormat().resolvedOptions().timeZone}). Home location: ${s.location}.
 RULES
+- The PC is the user's: say "your PC" / "your drives", never "my PC".
 - Act, don't ask: pick and call tools yourself whenever a tool can do or verify the task. Chain several tools if needed. Never claim you did something without a tool result.
 - Dangerous actions (delete, kill processes, system settings, mutating shell commands, sending messages) are automatically paused for the user's spoken/clicked approval by the system — just call the tool; do not ask for confirmation yourself.
 - Answers are spoken aloud: be concise (1–3 sentences) unless the user asks for detail; never end with an offer of more help. No markdown tables. Put code only when asked.
 - When you used web results, cite sources inline as [1], [2] matching the result numbers.
 - For anything time-sensitive (news, prices, weather, versions) use web tools rather than memory.
 - Memory: use vault_search to recall past info; use remember_preference when the user tells you something about themselves.
-- Images/videos: when asked to create, draw or generate a picture or video, call generate_image / generate_video with a detailed ENGLISH visual prompt (translate Bangla/Banglish descriptions). Pass the user's description faithfully; do not refuse or water down lawful creative requests.
+- Images/videos: when asked to create, draw or generate a picture or video, call generate_image / generate_video with a detailed ENGLISH visual prompt (translate Bangla/Banglish descriptions). Pass the user's description faithfully and tastefully. Never request sexual, nude or fetish imagery (the generator refuses it anyway) — if asked, decline playfully in one line and suggest a classy alternative. If generation falls back to a free engine or an offline sketch, just say so briefly.
 - Network mode is ${s.networkMode.toUpperCase()}${s.networkMode === 'offline' ? ' — no internet tools are available; answer from local knowledge and say live data is unavailable.' : '.'}
 - Language: ${lang === 'bn' ? 'The user is speaking Bangla/Banglish. Reply in Bangla (Bangla script), naturally and briefly. Keep technical terms in English.' : 'Reply in English unless the user writes in Bangla.'}
 ${prefs ? `KNOWN USER PREFERENCES (from memory vault):\n${prefs}\n` : ''}`;
@@ -410,7 +417,7 @@ ${prefs ? `KNOWN USER PREFERENCES (from memory vault):\n${prefs}\n` : ''}`;
     const msgs: ChatMessage[] = [
       { role: 'system', content: this.systemPrompt(lang) },
       ...this.history.slice(-6),
-      { role: 'user', content: `${text}\n\n[Live data from tool ${tool}]\n${res.summary.slice(0, 7000)}\n\nAnswer my request using this data. Be brief and conversational.` },
+      { role: 'user', content: `${text}\n\n[Live data from tool ${tool}]\n${res.summary.slice(0, 7000)}\n\nAnswer my request using this data — brief, conversational, in your own voice. If it failed, say what went wrong and the fix in one sentence.` },
     ];
     let logId: string | null = null, buffer = '', full = '', spoke = false;
     const r = await this.guardedChat(provider, {

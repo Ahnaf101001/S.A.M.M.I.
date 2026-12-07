@@ -89,9 +89,15 @@ export interface PublicSettings {
   media: {
     engine: 'auto' | 'local' | 'cloud'; localImage: 'auto' | 'comfyui' | 'a1111'; comfyUrl: string; a1111Url: string;
     cloudImage: string; cloudVideo: string; negativePrompt: string; style: string; width: number; height: number; videoSeconds: number;
-    localStatus: { comfyui: boolean; a1111: boolean; ffmpeg: boolean };
+    localStatus: { comfyui: boolean; a1111: boolean; ffmpeg: boolean; installed?: boolean; engineKind?: string | null; engineDir?: string | null; autoStart?: boolean };
+    autoStartLocal: boolean; freeOnline: boolean; localEngineDir: string; defaultEngineDir: string;
+    calibration?: { gpu: string; vramMB: number; ramGB: number; profile: string; checkpoint: string; width: number; height: number; steps: number; flags: string[] } | null;
+    installing?: boolean;
   };
-  remote: { enabled: boolean; port: number; key: string; allowApprovals: boolean; addresses: string[] };
+  remote: { enabled: boolean; port: number; key: string; allowApprovals: boolean; addresses: string[]; pin?: string; pinExpiresAt?: number; qr?: string };
+  userName: string;
+  addressAs: string;
+  location: string;
   firstRunDone: boolean;
   packaged: boolean;
   voiceInstalled: boolean;
@@ -123,6 +129,9 @@ export interface SammiBridge {
   previewVoice(lang?: 'en' | 'bn'): Promise<{ engine: string }>;
   installKokoro(): Promise<{ ok: boolean; message: string }>;
   refreshModels(): Promise<PublicSettings>;
+  installImageEngine(dir?: string): Promise<{ ok: boolean; message: string }>;
+  calibrateImageEngine(): Promise<PublicSettings>;
+  newPairingPin(): Promise<PublicSettings>;
   hide(): void;
   shutdown(): void;
   speakingDone(): void;

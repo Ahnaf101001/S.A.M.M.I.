@@ -26,10 +26,11 @@ export async function comfyCheckpoints(url: string): Promise<string[]> {
 }
 
 /** Default text-to-image graph (ComfyUI API format) for SD 1.5 / SDXL checkpoints. */
-export function comfyTxt2ImgGraph(ckpt: string, r: ImageRequest) {
+export interface SamplerTune { cfg?: number; sampler?: string; scheduler?: string }
+export function comfyTxt2ImgGraph(ckpt: string, r: ImageRequest, tune: SamplerTune = {}) {
   const sdxl = /xl|sdxl|pony|illustrious/i.test(ckpt);
   return {
-    '3': { class_type: 'KSampler', inputs: { seed: r.seed, steps: r.steps, cfg: sdxl ? 6 : 7, sampler_name: 'euler_ancestral', scheduler: 'normal', denoise: 1, model: ['4', 0], positive: ['6', 0], negative: ['7', 0], latent_image: ['5', 0] } },
+    '3': { class_type: 'KSampler', inputs: { seed: r.seed, steps: r.steps, cfg: tune.cfg ?? (sdxl ? 6 : 7), sampler_name: tune.sampler ?? 'euler_ancestral', scheduler: tune.scheduler ?? 'normal', denoise: 1, model: ['4', 0], positive: ['6', 0], negative: ['7', 0], latent_image: ['5', 0] } },
     '4': { class_type: 'CheckpointLoaderSimple', inputs: { ckpt_name: ckpt } },
     '5': { class_type: 'EmptyLatentImage', inputs: { width: r.width, height: r.height, batch_size: 1 } },
     '6': { class_type: 'CLIPTextEncode', inputs: { text: r.prompt, clip: ['4', 1] } },
@@ -86,7 +87,7 @@ async function comfyRun(url: string, graph: any, prefer: 'image' | 'video', time
   return { buf: Buffer.from(await v.arrayBuffer()), ext: path.extname(out.filename).slice(1) || extFromMime(v.headers.get('content-type'), prefer === 'video' ? 'mp4' : 'png') };
 }
 
-export async function comfyImage(url: string, r: ImageRequest, opts: { checkpoint?: string; workflowFile?: string; signal?: AbortSignal; onTick?: (s: number) => void }): Promise<MediaResult> {
+export async function comfyImage(url: string, r: ImageRequest, opts: { checkpoint?: string; workflowFile?: string; tune?: SamplerTune; signal?: AbortSignal; onTick?: (s: number) => void }): Promise<MediaResult> {
   let graph: any;
   let label: string;
   if (opts.workflowFile) {
@@ -98,7 +99,7 @@ export async function comfyImage(url: string, r: ImageRequest, opts: { checkpoin
     if (!ckpt) throw new Error('ComfyUI has no checkpoints. Put a model (e.g. sd_xl_base_1.0.safetensors) in ComfyUI/models/checkpoints, or set a custom workflow in Settings → Media.');
     // SD 1.5-class checkpoints are trained at 512 px; SDXL/Flux at 1024 px.
     if (!/xl|sdxl|pony|illustrious|flux|sd3/i.test(ckpt) && r.width * r.height > 768 * 768) r = { ...r, ...sizeFor(aspectOf(r.width, r.height), 512) };
-    graph = comfyTxt2ImgGraph(ckpt, r);
+    graph = comfyTxt2ImgGraph(ckpt, r, opts.tune);
     label = 'ComfyUI · ' + ckpt.replace(/\.(safetensors|ckpt)$/i, '');
   }
   const o = await comfyRun(url, graph, 'image', 10 * 60_000, opts.signal, opts.onTick);
@@ -201,6 +202,47 @@ export async function titleCard(text: string, out: string, idx: number, total: n
     `drawtext=${fontArg}text='S.A.M.M.I.  STORYBOARD  ${idx + 1}/${total}':fontcolor=0x67e8f9@0.8:fontsize=${Math.round(H / 40)}:x=(w-text_w)/2:y=h-${Math.round(H / 10)}`,
   ].join(',');
   await runFfmpeg(['-y', '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', `color=c=${hues[idx % hues.length]}:s=${W}x${H}`, '-vf', vf, '-frames:v', '1', out], signal, 60_000);
+}
+
+/** Mood palette for an offline sketch, picked from the words in the prompt. */
+export function sketchPalette(prompt: string): [string, string, string] {
+  const p = prompt.toLowerCase();
+  const sets: [RegExp, [string, string, string]][] = [
+    [/sunset|sunrise|dusk|dawn|golden|fire|desert|autumn/, ['0x2a0f3d', '0xff7a45', '0xffd27a']],
+    [/ocean|sea|beach|wave|lake|river|water|rain|ice|snow|winter/, ['0x021b2e', '0x0e7490', '0x7dd3fc']],
+    [/forest|jungle|tree|garden|grass|nature|mountain|valley|tea/, ['0x07170d', '0x166534', '0x86efac']],
+    [/night|neon|cyberpunk|city|space|galaxy|star|future|sci-?fi/, ['0x0b0423', '0x7e22ce', '0x22d3ee']],
+    [/flower|love|rose|pink|cute|candy|cherry/, ['0x2a0a1d', '0xdb2777', '0xfbcfe8']],
+  ];
+  return sets.find(([re]) => re.test(p))?.[1] ?? ['0x030812', '0x0e7490', '0x67e8f9'];
+}
+
+/**
+ * Offline fallback when no AI image engine is available: a clean, clearly-labelled concept card rendered with FFmpeg
+ * (mood gradient from the prompt + the prompt as a caption). Never pretends to be an AI render.
+ */
+export async function offlineSketch(r: ImageRequest, signal?: AbortSignal): Promise<MediaResult> {
+  const W = Math.min(1280, Math.max(512, r.width)), H = Math.min(1280, Math.max(512, r.height));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sammi-sketch-'));
+  try {
+    const out = path.join(dir, 'sketch.png');
+    const txt = path.join(dir, 'caption.txt');
+    fs.writeFileSync(txt, wrapText(r.prompt, Math.round(W / 26), 6), 'utf8');
+    const [c0, c1, c2] = sketchPalette(r.prompt);
+    const font = ['segoeui.ttf', 'arial.ttf', 'Nirmala.ttc'].map((f) => path.join(process.env.WINDIR || 'C:\\Windows', 'Fonts', f)).find((f) => fs.existsSync(f));
+    const esc = (p: string) => p.replace(/\\/g, '/').replace(/:/g, '\\:');
+    const fontArg = font ? `fontfile='${esc(font)}':` : '';
+    const seed = r.seed % 100000;
+    const vf = [
+      `geq=r='(${parseInt(c0.slice(2, 4), 16)}*(1-Y/H)+${parseInt(c1.slice(2, 4), 16)}*(Y/H))*(0.85+0.15*sin((X+${seed})/97))':g='(${parseInt(c0.slice(4, 6), 16)}*(1-Y/H)+${parseInt(c1.slice(4, 6), 16)}*(Y/H))*(0.85+0.15*cos((Y+${seed})/83))':b='(${parseInt(c0.slice(6, 8), 16)}*(1-Y/H)+${parseInt(c1.slice(6, 8), 16)}*(Y/H))'`,
+      'noise=alls=6:allf=t', 'vignette=PI/5',
+      `drawbox=x=${Math.round(W * 0.06)}:y=${Math.round(H * 0.06)}:w=${Math.round(W * 0.88)}:h=${Math.round(H * 0.88)}:color=${c2}@0.35:t=2`,
+      `drawtext=${fontArg}textfile='${esc(txt)}':fontcolor=0xffffff:fontsize=${Math.round(H / 18)}:line_spacing=${Math.round(H / 70)}:x=(w-text_w)/2:y=(h-text_h)/2:shadowcolor=black@0.6:shadowx=2:shadowy=2`,
+      `drawtext=${fontArg}text='OFFLINE SKETCH  ·  S.A.M.M.I.':fontcolor=${c2}@0.9:fontsize=${Math.round(H / 34)}:x=(w-text_w)/2:y=h-${Math.round(H / 8)}`,
+    ].join(',');
+    await runFfmpeg(['-y', '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', `color=c=${c0}:s=${W}x${H}`, '-vf', vf, '-frames:v', '1', out], signal, 60_000);
+    return { buf: fs.readFileSync(out), ext: 'png', engine: 'Offline sketch (FFmpeg)', width: W, height: H };
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 }
 
 /** Shot list for a storyboard: the prompt seen from a few cinematic angles. */

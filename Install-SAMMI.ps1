@@ -6,8 +6,9 @@
 .PARAMETER SkipVoice    Don't install the local speech-to-text engine.
 .PARAMETER Model        Ollama chat model to pull (default qwen2.5:3b). Try llama3.2:3b, qwen2.5:7b (8 GB+ VRAM).
 .PARAMETER VisionModel  Ollama vision model to pull (default qwen2.5vl:3b). Use "" to skip.
+.PARAMETER ImageEngine  Also run Local Image Engine Setup & Auto-Calibration (portable ComfyUI + compact model, ~4 GB).
 #>
-param([switch]$SkipOllama, [switch]$SkipVoice, [string]$Model = 'qwen2.5:3b', [string]$VisionModel = 'qwen2.5vl:3b', [switch]$GpuVoice)
+param([switch]$SkipOllama, [switch]$SkipVoice, [string]$Model = 'qwen2.5:3b', [string]$VisionModel = 'qwen2.5vl:3b', [switch]$GpuVoice, [switch]$ImageEngine)
 $ErrorActionPreference = 'Stop'
 $Root = $PSScriptRoot
 Set-Location $Root
@@ -51,6 +52,13 @@ if (-not $SkipOllama) {
   & $ollama pull nomic-embed-text
   if ($VisionModel) { & $ollama pull $VisionModel }
   Ok 'Ollama models ready'
+}
+
+if ($ImageEngine) {
+  Step 'Local Image Engine Setup & Auto-Calibration'
+  & (Join-Path $Root 'scripts\Setup-ImageEngine.ps1') -NoPause
+} else {
+  Ok 'Local image engine: skipped (run scripts\Setup-ImageEngine.ps1 or Settings > Media Studio any time)'
 }
 
 Step 'Configuration'

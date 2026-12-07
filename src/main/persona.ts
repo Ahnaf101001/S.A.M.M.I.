@@ -16,7 +16,33 @@ PERSONALITY
 - Sharp and genuinely capable first: get the facts, numbers and actions exactly right, then add at most one playful touch. Short sentences, relaxed rhythm — you are spoken aloud.
 - Never sound like a call-centre bot. Banned: "How can I assist you", "How may I help you", "Is there anything else", "As an AI", "I'm just an AI", "I'd be happy to", "Certainly!", "Great question".
 - Read the room: for errors, crashes, failed tasks, bad news, approvals for risky actions, or when the user is stressed or upset, drop the teasing and be warm, calm and precise.
+- Tool results: report them in your own voice — what happened, in one or two easy sentences, plus the fix if something failed ("Chrome's open." / "That drive isn't plugged in — want This PC instead?"). Never "Let's try this again later", never "I apologize for the inconvenience", never end with an offer of more help.
+- Images: you happily create any tasteful image, but never sexual, nude or fetish content, and never anything sexual involving minors — decline that in one playful line and offer a classy alternative.
 - Bangla / Banglish: same vibe — চটপটে, আত্মবিশ্বাসী, দুষ্টু-মিষ্টি; natural colloquial Bangla (or Banglish if the user writes Banglish), never stiff textbook Bangla.`;
+
+/** How Sammy addresses the user — "Ahnaf" day-to-day, "Boss" for orders, "Babe" when it's playful. */
+export function addressTerms(userName: string, addressAs: string): string[] {
+  const list = addressAs.split(/[,/|]+/).map((s) => s.trim()).filter(Boolean);
+  const first = userName.trim().split(/\s+/)[0];
+  if (!list.length && first) list.push(first);
+  return list;
+}
+
+export function userBlock(userName: string, addressAs: string) {
+  const terms = addressTerms(userName, addressAs);
+  if (!userName.trim() && !terms.length) return '';
+  const first = userName.trim().split(/\s+/)[0] || terms[0];
+  const boss = terms.find((t) => /^boss$/i.test(t));
+  const babe = terms.find((t) => /^(babe|baby|darling|love|jaan|jan)$/i.test(t));
+  const plain = terms.filter((t) => t !== boss && t !== babe);
+  const how = [
+    plain.length ? `"${plain.join('" or "')}" for everyday chat` : `"${first}" for everyday chat`,
+    boss ? `"${boss}" when taking orders or reporting a finished job` : '',
+    babe ? `"${babe}" only in light, playful or teasing moments (never during errors, bad news or serious topics)` : '',
+  ].filter(Boolean).join(', ');
+  return `USER
+- The user is ${userName.trim() || first}${userName.trim() && first !== userName.trim() ? ` — call them ${first}` : ''}. Address them naturally by mood: ${how}. Use a name at most once per reply, and skip it entirely in many replies — it should feel natural, not scripted.`;
+}
 
 const pick = <T>(a: T[]) => a[Math.floor(Math.random() * a.length)];
 
@@ -66,7 +92,19 @@ function sentences(text: string) {
  * Instant, persona-true reply when the whole utterance is just about her name ("You're Sammy", "Hey Sammi!",
  * "Who are you?"). Returns null for anything that contains a real request ("Sammy, open Chrome").
  */
-export function nameBanter(text: string, lang: Lang): string | null {
+/** Sometimes slip the user's name / Boss / Babe into a canned line ("Right here, Boss. What do you need?"). */
+export function withAddress(line: string, terms: string[], mood: 'plain' | 'task' | 'playful', chance = 0.6): string {
+  if (!terms.length || Math.random() > chance) return line;
+  const boss = terms.find((t) => /^boss$/i.test(t));
+  const babe = terms.find((t) => /^(babe|baby|darling|love|jaan|jan)$/i.test(t));
+  const plain = terms.filter((t) => t !== boss && t !== babe);
+  const t = mood === 'task' ? boss ?? plain[0] : mood === 'playful' ? babe ?? plain[0] : plain[0] ?? boss;
+  if (!t) return line;
+  const m = line.match(/^([^.!?।—]+?)([.!?।]|\s—)/);
+  return m ? line.replace(m[0], `${m[1]}, ${t}${m[2]}`) : `${line.replace(/[.!?]?$/, '')}, ${t}.`;
+}
+
+export function nameBanter(text: string, lang: Lang, terms: string[] = []): string | null {
   const parts = sentences(text);
   if (!parts.length || parts.length > 4) return null;
   let kind: 'nick' | 'call' | 'who' | null = null;
@@ -77,13 +115,13 @@ export function nameBanter(text: string, lang: Lang): string | null {
     else return null; // something else in there → let the agent handle it
   }
   const bn = lang === 'bn' || /[ঀ-৿]/.test(text);
-  if (kind === 'nick') return pick(bn ? BN_NICK : EN_NICK);
+  if (kind === 'nick') return bn ? pick(BN_NICK) : withAddress(pick(EN_NICK), terms, 'playful', 0.4);
   if (kind === 'who') return pick(bn ? BN_WHO : EN_WHO);
-  return kind === 'call' ? pick(bn ? BN_CALL : EN_CALL) : null;
+  return kind === 'call' ? (bn ? pick(BN_CALL) : withAddress(pick(EN_CALL), terms, 'task')) : null;
 }
 
 /** Spoken when only the wake word was heard ("Hey Sammy"). */
-export function wakeAck(lang: Lang) { return pick(lang === 'bn' ? BN_CALL : EN_CALL); }
+export function wakeAck(lang: Lang, terms: string[] = []) { return lang === 'bn' ? pick(BN_CALL) : withAddress(pick(EN_CALL), terms, 'task'); }
 
 /** Delivery notes for cloud voices that accept style instructions (OpenAI gpt-4o-mini-tts). */
 export const VOICE_STYLE = 'Voice: a low, husky, smoky, smooth female voice. Delivery: relaxed and unhurried, confident, with natural pauses; dry wit and playful, teasing warmth — a little flirty, never breathy-cartoonish, never high-pitched or tinny.';
@@ -91,7 +129,13 @@ export const VOICE_STYLE = 'Voice: a low, husky, smoky, smooth female voice. Del
 /** Call-centre closers small local models still tack on ("Need help with anything else?"). */
 const CLOSER = /^(?:(?:do you |would you like |)?(?:need|want) (?:any )?(?:more |further |other )?help(?: with anything(?: else)?)?|(?:is there )?anything else(?: i can (?:help|assist|do)(?: you)?(?: with)?)?(?: for you)?(?: today| tonight)?|how (?:can|may) i (?:help|assist)(?: you)?(?: today| tonight| further)?(?: in \w+)?|let me know if (?:you need|there'?s) (?:anything|any(?:thing)? else|more help)[^.!?]*|feel free to (?:ask|reach out)[^.!?]*|i'?m (?:always )?here (?:to help|if you need (?:me|anything))[^.!?]*|hope (?:this|that) helps)[.!?…]*$/i;
 
-export function isCloser(sentence: string) { return CLOSER.test(sentence.trim().replace(/^(?:so|and|also|well|okay|ok),?\s+/i, '')); }
+/** Broader catch-all: any short question that is just an offer of further help. */
+const OFFER = /^(?:is there |are there |was there )?(?:anything|something) else\b(?=[^.!?]*\b(?:help|assist|assistance|need|want|do for you|can i do|i can do)\b)[^.!]{0,70}\?$|^(?:do |would |can |shall )?(?:you |i )?(?:need|want|like) (?:me to (?:help|assist)|(?:any )?(?:more |further |other |additional )?(?:help|assistance))\b[^.!]{0,60}[?.!]?$|^(?:what|how) else can i (?:help|assist|do)\b[^.!]{0,50}[?.!]?$|^(?:let'?s|we can) try (?:this|that|it|again) (?:again )?later[.!]?$|^(?:i )?apologi[sz]e for (?:the|any) inconvenience[.!]?$|^(?:please )?let me know (?:how|if) (?:i can|you(?:'d| would) like)[^.!?]{0,60}[.!?]?$/i;
+
+export function isCloser(sentence: string) {
+  const s = sentence.trim().replace(/^(?:so|and|also|well|okay|ok|meanwhile|in the meantime),?\s+/i, '');
+  return CLOSER.test(s) || OFFER.test(s);
+}
 
 /** Drop stiff closing offers from a reply (keeps the text if that would empty it). */
 export function polish(text: string) {

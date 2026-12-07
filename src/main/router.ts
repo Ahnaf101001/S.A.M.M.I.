@@ -2,6 +2,8 @@
 // straight to a tool — no LLM round-trip. Anything not matched confidently falls through to the LLM agent,
 // which picks tools automatically via function calling.
 
+import { planLaunch } from './tools/launcher';
+
 export interface Route { tool: string; args: Record<string, unknown>; respond: 'direct' | 'llm' }
 
 type Rule = { re: RegExp; build: (m: RegExpMatchArray, text: string) => Route | null };
@@ -118,9 +120,12 @@ const RULES: Rule[] = [
   // ---- open app ----
   { re: /^(?:open|launch|start|run)\s+(?:up\s+)?(.{2,40})$/i, build: (m) => {
     const name = clean(m[1]);
+    const plan = planLaunch(name, () => false);
+    if (plan.kind === 'explorer' || plan.kind === 'uri') return { tool: 'open_app', args: { name }, respond: 'direct' }; // This PC, E drive, Downloads, bluetooth settings
     if (/\b(file|folder|note|port|command|test|tests|script|build|it|this|that)\b/i.test(name) || /[\\/]/.test(name)) return null;
     return { tool: 'open_app', args: { name }, respond: 'direct' };
   } },
+  { re: /^(?:show|go to|take me to|browse)\s+(?:my\s+)?(this pc|my computer|(?:the\s+)?[a-z]\s*(?:drive|:)|drive\s+[a-z]|downloads|documents|desktop|pictures|recycle bin)$/i, build: (m) => ({ tool: 'open_app', args: { name: clean(m[1]) }, respond: 'direct' }) },
   { re: /^(.{2,40}?)\s+(?:kholo|khulo|open koro|chalu koro|খোলো|খুলো|চালু করো)$/i, build: (m) => ({ tool: 'open_app', args: { name: clean(m[1]) }, respond: 'direct' }) },
 ];
 

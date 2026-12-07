@@ -2,11 +2,38 @@ import { spawn, execFile } from 'child_process';
 
 export interface RunResult { code: number; stdout: string; stderr: string; timedOut: boolean }
 
-/** Run a PowerShell script block (no profile, hidden). */
+/**
+ * PowerShell started with -EncodedCommand and redirected pipes serialises its error / progress / warning streams
+ * as CLIXML ("#< CLIXML <Objs …>"). Turn that back into the plain message text.
+ */
+export function cleanPSError(stderr: string): string {
+  if (!stderr) return '';
+  if (!stderr.includes('#< CLIXML') && !stderr.includes('<Objs')) return stderr.trim();
+  const decode = (s: string) => s
+    .replace(/_x000D_/g, '').replace(/_x000A_/g, '\n').replace(/_x0009_/g, ' ')
+    .replace(/_x([0-9A-Fa-f]{4})_/g, (_, h) => String.fromCharCode(parseInt(h, 16)))
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
+  const errors = [...stderr.matchAll(/<S S="Error">([\s\S]*?)<\/S>/g)].map((m) => decode(m[1])).join('');
+  const lines = errors.split('\n').map((l) => l.trim()).filter(Boolean)
+    // drop PowerShell's position block ("At line:3 char:5", "+ throw …", "+ CategoryInfo …")
+    .filter((l) => !/^(At line:\d+|At [A-Z]:\\|\+ |\+$|~+$|CategoryInfo|FullyQualifiedErrorId)/.test(l));
+  return lines.join(' ').replace(/\s+/g, ' ').trim();
+}
+
+/** First meaningful line of a PowerShell error (CLIXML-safe). */
+export function psError(r: RunResult, fallback = 'PowerShell command failed'): string {
+  const msg = cleanPSError(r.stderr);
+  return (msg.split('\n')[0] || (r.timedOut ? 'timed out' : '') || fallback).slice(0, 300);
+}
+
+/** Run a PowerShell script block (no profile, hidden). Errors come back as plain text on stderr, never CLIXML. */
 export function runPS(script: string, timeoutMs = 20000): Promise<RunResult> {
-  const prefix = "$ProgressPreference='SilentlyContinue';$ErrorActionPreference='Stop';[Console]::OutputEncoding=[Text.Encoding]::UTF8;";
-  const encoded = Buffer.from(prefix + script, 'utf16le').toString('base64');
-  return runProcess('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded], timeoutMs);
+  const prefix = "$ProgressPreference='SilentlyContinue';$WarningPreference='SilentlyContinue';$InformationPreference='SilentlyContinue';$ErrorActionPreference='Stop';[Console]::OutputEncoding=[Text.Encoding]::UTF8;\n";
+  // A terminating error is written as one plain line and exit code 1 (instead of a serialised ErrorRecord).
+  const wrapped = `${prefix}try {\n${script}\n} catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }`;
+  const encoded = Buffer.from(wrapped, 'utf16le').toString('base64');
+  return runProcess('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-OutputFormat', 'Text', '-EncodedCommand', encoded], timeoutMs)
+    .then((r) => ({ ...r, stderr: cleanPSError(r.stderr) }));
 }
 
 /** Run PowerShell and parse JSON output (script should end with ConvertTo-Json). */

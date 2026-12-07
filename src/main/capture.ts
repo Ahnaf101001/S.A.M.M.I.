@@ -1,6 +1,7 @@
 import type { BrowserWindow } from 'electron';
 import * as fs from 'fs';
 import * as path from 'path';
+import * as QRCode from 'qrcode';
 import type { HudEvent, PublicSettings, CoreState, MediaItem } from '../shared/types';
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -73,6 +74,9 @@ export async function runCaptureDemo(win: BrowserWindow, emit: (e: HudEvent) => 
     if (tab === 'remote') {
       // never publish the real access key or LAN addresses in the manuals
       await win.webContents.executeJavaScript(`(()=>{const k=document.getElementById('remote-key');if(k)k.textContent='Xy7k2Qp9LmA4';const a=document.getElementById('remote-addrs');if(a)a.innerHTML='<div>http://192.168.1.20:47825</div>';})()`);
+      const qr = await QRCode.toDataURL('http://192.168.1.20:47825/pair?p=482913', { margin: 1, width: 220, color: { dark: '#031018', light: '#e0f7ff' } });
+      await win.webContents.executeJavaScript(`(()=>{const c=document.getElementById('pair-card');if(c)c.classList.remove('hidden');const q=document.getElementById('remote-qr');if(q)q.src=${JSON.stringify(qr)};const p=document.getElementById('remote-pin');if(p)p.textContent='482 913';const e=document.getElementById('pin-expiry');if(e)e.textContent='· valid until 10:30';})()`);
+      await wait(200);
     }
     await snap(`settings-${tab}`, '#settings-card');
   }
