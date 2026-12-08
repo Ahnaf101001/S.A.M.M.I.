@@ -177,6 +177,8 @@ export class ImageEngineManager {
   /** Best install (or null). */
   best(): EngineInstall | null { return preferKind(this.installs(), this.prefer())[0] ?? null; }
   get startedByUs() { return !!this.child; }
+  /** PID of the engine process S.A.M.M.I. started (for the RAM report), if any. */
+  get pid(): number | undefined { return this.child?.pid; }
 
   /** Start the best install if it isn't already serving. Resolves true when the API answers. */
   async ensureRunning(note: (t: string) => void = () => {}, timeoutMs = 240_000, signal?: AbortSignal): Promise<boolean> {

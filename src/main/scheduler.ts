@@ -5,6 +5,7 @@ import { paths, ensureDir } from './paths';
 import { loadSettings, updateSettings } from './config';
 import type { Telemetry } from '../shared/types';
 import { createLogger } from './logger';
+import { ramStats, ramLevel, type RamLevel } from './memdiag';
 
 const log = createLogger('scheduler');
 
@@ -40,7 +41,32 @@ export function evaluateWatchdog(t: Telemetry, limits: { cpuTempC: number; gpuTe
   return alerts;
 }
 
+export interface RamAlertState { armed: boolean; lastAt: number; lastLevel: RamLevel | ''; aboveSince: number }
+export interface RamAlertCfg { notifyAt: number; rearmDrop: number; cooldownMs: number; remindMs: number; sustainMs: number }
+export const RAM_ALERT_DEFAULTS: Omit<RamAlertCfg, 'notifyAt'> = { rearmDrop: 5, cooldownMs: 10 * 60_000, remindMs: 30 * 60_000, sustainMs: 10_000 };
+
+/**
+ * RAM alert decision with hysteresis (unit-tested). An alert needs the usage to stay at/above `notifyAt` for `sustainMs`.
+ * After an alert it re-arms only once usage falls below `notifyAt - rearmDrop`; while it stays high it reminds at most every `remindMs`,
+ * except that a climb into the severe band (≥95 %) is reported once straight away.
+ */
+export function ramAlertDecision(st: RamAlertState, percent: number, now: number, cfg: RamAlertCfg): { notify: boolean; level: RamLevel } {
+  const level = ramLevel(percent);
+  if (percent < cfg.notifyAt) {
+    st.aboveSince = 0;
+    if (percent < cfg.notifyAt - cfg.rearmDrop) { st.armed = true; st.lastLevel = ''; }
+    return { notify: false, level };
+  }
+  if (!st.aboveSince) st.aboveSince = now;
+  if (now - st.aboveSince < cfg.sustainMs) return { notify: false, level };
+  const since = now - st.lastAt;
+  const notify = (st.armed && since >= cfg.cooldownMs) || since >= cfg.remindMs || (level === 'severe' && st.lastLevel !== 'severe' && since >= 60_000);
+  if (notify) { st.armed = false; st.lastAt = now; st.lastLevel = level; }
+  return { notify, level };
+}
+
 export class Scheduler extends EventEmitter {
+  private ramState: RamAlertState = { armed: true, lastAt: 0, lastLevel: '', aboveSince: 0 };
   private reminders: Reminder[] = [];
   private timer: NodeJS.Timeout | null = null;
   private lastAlert = new Map<string, number>();
@@ -81,7 +107,12 @@ export class Scheduler extends EventEmitter {
   /** Feed telemetry to the watchdogs (called every second by main). */
   onTelemetry(t: Telemetry) {
     const s = loadSettings();
-    for (const a of evaluateWatchdog(t, s.watchdog, { thermal: s.routines.thermalWatchdog, ram: s.routines.ramWatchdog })) {
+    ramStats.record(t.ram.percent, t.ts);
+    if (s.routines.ramWatchdog) {
+      const d = ramAlertDecision(this.ramState, t.ram.percent, Date.now(), { ...RAM_ALERT_DEFAULTS, notifyAt: s.watchdog.ramPercent });
+      if (d.notify) { log.warn(`watchdog: RAM ${t.ram.percent}% (${t.ram.usedGB}/${t.ram.totalGB} GB, ${d.level})`); this.emit('ram-alert', { telemetry: t, level: d.level }); }
+    }
+    for (const a of evaluateWatchdog(t, s.watchdog, { thermal: s.routines.thermalWatchdog, ram: false })) {
       const last = this.lastAlert.get(a.key) ?? 0;
       if (Date.now() - last > 10 * 60_000) { this.lastAlert.set(a.key, Date.now()); this.emit('alert', a.message); log.warn('watchdog: ' + a.message); }
     }

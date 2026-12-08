@@ -50,7 +50,8 @@ const RULES: Rule[] = [
     return { tool: 'toggle_system_setting', args: { setting, state }, respond: 'direct' };
   } },
   // ---- telemetry / processes ----
-  { re: /\b((eating|using|hogging|consuming|taking)\b.*\b(ram|memory|cpu)|top (cpu |memory |ram )?processes|beshi (ram|memory|cpu)|kon (app|program).*(ram|memory|cpu))\b/i, build: (_m, t) => ({ tool: 'top_processes', args: { sort: /cpu/i.test(t) ? 'cpu' : 'memory' }, respond: 'llm' }) },
+  { re: /\b(optimi[sz]e (your |ur )?(memory|ram)( usage)?|unload (the |your |unnecessary |unused )?(local )?models?|free (up )?(your |ur )?(memory|ram|vram))\b/i, build: () => ({ tool: 'optimize_memory', args: {}, respond: 'llm' }) },
+  { re: /\b((eating|using|hogging|consuming|taking)\b.*\b(ram|memory|cpu)|top (cpu |memory |ram )?(consuming )?processes|(memory|ram)[- ]consuming|why is (my )?(memory|ram)( usage)? (so )?high|beshi (ram|memory|cpu)|kon (app|program).*(ram|memory|cpu))\b/i, build: (_m, t) => /\bcpu\b/i.test(t) ? ({ tool: 'top_processes', args: { sort: 'cpu' }, respond: 'llm' }) : ({ tool: 'memory_report', args: {}, respond: 'llm' }) },
   { re: /\b(how('?s| is) my (pc|computer|laptop|system)( doing)?|system (status|stats|telemetry)|(cpu|gpu|ram|memory|vram)\s*(usage|load|temp(erature)?|koto|status|use)|(cpu|gpu) temp|pc kemon|সিস্টেম স্ট্যাটাস|র‍্যাম|সিপিইউ)\b/i, build: () => ({ tool: 'system_telemetry', args: {}, respond: 'llm' }) },
   { re: /\b(disk space|storage (left|space)|how much (free )?space|drive space|kotota jayga)\b/i, build: () => ({ tool: 'disk_analyzer', args: {}, respond: 'llm' }) },
   { re: /\b(why did (my )?(pc|computer|laptop|it) crash|crash(ed)? (log|report)s?|system errors?|event (log|viewer)|recent errors)\b/i, build: () => ({ tool: 'event_log_errors', args: { hours: 48 }, respond: 'llm' }) },

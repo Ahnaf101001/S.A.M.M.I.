@@ -32,6 +32,7 @@ import { stripWakeWord } from './lang';
 import { mentionsName, wakeAck, addressTerms } from './persona';
 import { runPS, psq, haltProcesses } from './ps';
 import { runCaptureDemo } from './capture';
+import { configureMemDiag, diagnoseMemory, toastText, ramStats, latestReport, type MemReport } from './memdiag';
 
 const log = createLogger('main');
 const VERSION = '1.0.0';
@@ -516,6 +517,17 @@ function registerIpc() {
     if (!full) return;
     if (reveal) shell.showItemInFolder(full); else await shell.openPath(full);
   });
+  ipcMain.handle('memory-report', async () => { const rep = await diagnoseMemory(); return { ...rep, series: ramStats.series(60) }; });
+  ipcMain.handle('optimize-memory', async () => {
+    const before = latestReport();
+    const n = await ollama.unloadAll(); warmedModel = '';
+    try { await imageEngine.unload(); } catch { /* not running */ }
+    await new Promise((r) => setTimeout(r, 2500));
+    const after = await diagnoseMemory();
+    const freed = before ? Math.round((before.ram.usedGB - after.ram.usedGB) * 10) / 10 : null;
+    agent.logEntry({ kind: 'system', text: n.length ? `⏏ Unloaded ${n.join(', ')}.${freed != null ? ` RAM ${before!.ram.usedGB} → ${after.ram.usedGB} GB.` : ''} No other apps were touched.` : 'Nothing of mine was loaded. The memory is used by other programs.' });
+    return { ...after, series: ramStats.series(60), unloaded: n };
+  });
   ipcMain.handle('unload-models', async () => { const n = await ollama.unloadAll(); warmedModel = ''; agent.logEntry({ kind: 'system', text: n.length ? `⏏ Unloaded ${n.join(', ')} — GPU memory freed.` : 'No local models were loaded.' }); return n; });
   ipcMain.handle('open-media-folder', async () => { await shell.openPath(ensureDir(paths.media)); });
   ipcMain.handle('open-external', async (_e, url: string) => { if (/^https?:\/\//.test(url)) await shell.openExternal(url); });
@@ -716,6 +728,10 @@ app.whenReady().then(async () => {
   });
 
   registerIpc();
+  configureMemDiag({
+    ownPids: () => ({ sammi: app.getAppMetrics().map((m) => m.pid), imageEngine: imageEngine.pid ? [imageEngine.pid] : [] }),
+    loadedModels: () => ollama.loaded(),
+  });
   createWindow();
 
   if (CAPTURE_MODE) {
@@ -751,6 +767,23 @@ app.whenReady().then(async () => {
     new Notification({ title: '⏰ S.A.M.M.I. reminder', body: r.text, icon: iconPath() }).show();
     agent.logEntry({ kind: 'system', text: `⏰ Reminder: ${r.text}` });
     agent.say(`Reminder: ${r.text}`, 'en');
+  });
+  scheduler.on('ram-alert', async ({ telemetry: t, level }: { telemetry: any; level: string }) => {
+    const s = loadSettings();
+    const who = s.addressAs.split(',').map((x) => x.trim()).find((x) => /^boss$/i.test(x)) ?? s.addressAs.split(',')[0]?.trim() ?? '';
+    let rep: MemReport | null = null;
+    try { rep = await diagnoseMemory(); } catch (e: any) { log.warn('memory diagnosis failed: ' + e.message); }
+    // Safe self-optimization only: at the severe level, while Sammy is idle, unload HER OWN local models. Other apps are never touched.
+    let auto = '';
+    if (rep && level === 'severe' && s.watchdog.ramAutoOptimize && agent.state === 'idle' && rep.models.length) {
+      const names = await ollama.unloadAll().catch(() => [] as string[]);
+      if (names.length) { warmedModel = ''; auto = ` I unloaded my own model (${names.join(', ')}) to give you room. It reloads when you next ask me something.`; }
+    }
+    const body = rep ? toastText(rep, who) + (auto ? ' Unloaded my local model.' : '') : `RAM usage is ${t.ram.percent}% (${t.ram.usedGB}/${t.ram.totalGB} GB). Ask me "what is eating my RAM?"`;
+    const n = new Notification({ title: level === 'severe' ? '⛔ S.A.M.M.I. watchdog — severe memory pressure' : '⚠ S.A.M.M.I. watchdog — critical memory usage', body, icon: iconPath() });
+    n.on('click', () => { toggleWindow(true); if (rep) emit({ type: 'memory', payload: rep }); });
+    n.show();
+    agent.logEntry({ kind: 'system', text: '⚠ ' + (rep ? rep.text : body) + auto });
   });
   scheduler.on('alert', (msg: string) => {
     new Notification({ title: '⚠ S.A.M.M.I. watchdog', body: msg, icon: iconPath() }).show();

@@ -3,6 +3,7 @@
 .env.*
 !.env.example
 config/settings.json
+config/remote-tls.*
 config/settings.json.broken-*
 mobile/signing/
 *.jks

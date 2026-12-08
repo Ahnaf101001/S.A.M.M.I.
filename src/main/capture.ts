@@ -113,4 +113,11 @@ export async function runCaptureDemo(win: BrowserWindow, emit: (e: HudEvent) => 
   }
   emit({ type: 'demo', payload: { open: null } });
   await wait(300);
+
+  // Memory diagnostics panel: real measurement of this PC (click the RAM card like a user would).
+  await win.webContents.executeJavaScript(`document.getElementById('ram-card').click()`);
+  for (let i = 0; i < 40; i++) { await wait(250); if (await win.webContents.executeJavaScript(`document.querySelectorAll('#mem-rows tr').length`)) break; }
+  await wait(400);
+  await snap('memory-panel', '#memory .modal-card');
+  await win.webContents.executeJavaScript(`document.getElementById('mem-close').click()`);
 }

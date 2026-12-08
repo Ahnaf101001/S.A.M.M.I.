@@ -201,7 +201,7 @@ function renderTelemetry(t: Telemetry) {
   push('cpu', t.cpu.load); push('ram', t.ram.percent); push('gpu', t.gpu?.load ?? 0); push('rx', t.net.rxKBps); push('tx', t.net.txKBps);
   $('m-cpu').textContent = `${t.cpu.load.toFixed(0)}%`;
   $('m-cpu-sub').textContent = `${t.cpu.cores} threads · ${t.cpu.temp != null ? t.cpu.temp.toFixed(0) + '°C' : 'temp n/a'}`;
-  $('m-ram').textContent = `${t.ram.percent.toFixed(0)}%`;
+  $('m-ram').textContent = `${t.ram.percent.toFixed(1)}%`;
   $('m-ram-sub').textContent = `${t.ram.usedGB.toFixed(1)} / ${t.ram.totalGB.toFixed(1)} GB`;
   if (t.gpu) {
     $('m-gpu').textContent = t.gpu.load != null ? `${t.gpu.load}%` : '–';
@@ -645,6 +645,44 @@ const studio = initStudio({ bridge, toast, esc, settings: () => settings });
 $('btn-studio').addEventListener('click', () => { $('settings').classList.add('hidden'); studio.open(); });
 $('btn-open-studio').addEventListener('click', (e) => { e.preventDefault(); $('settings').classList.add('hidden'); studio.open(); });
 
+// ------------------------------------------------------------------ Memory diagnostics panel (RAM watchdog)
+const KIND: Record<string, string> = { sammi: 'S.A.M.M.I.', ai: 'AI model', browser: 'Browser', system: 'Windows', dev: 'Developer tool', app: 'App' };
+const LEVEL_CLS: Record<string, string> = { normal: 'border-emerald-400/40 text-emerald-300', elevated: 'border-cyan-400/40 text-cyan-300', high: 'border-amber-400/40 text-amber-300', critical: 'border-rose-400/50 text-rose-300', severe: 'border-rose-500 text-rose-200' };
+const gbs = (mb: number) => (mb / 1024).toFixed(1) + ' GB';
+function renderMemory(r: any) {
+  $('memory').classList.remove('hidden');
+  const lv = $('mem-level'); lv.textContent = r.ram.level; lv.className = 'rounded-full border px-2 py-0.5 text-[10px] uppercase tracking-widest ' + (LEVEL_CLS[r.ram.level] ?? '');
+  $('mem-time').textContent = 'measured ' + new Date(r.ts).toLocaleTimeString();
+  const cell = (k: string, v: string) => `<div class="rounded-lg border border-cyan-400/10 bg-black/30 px-2 py-1.5"><div class="text-[9px] uppercase tracking-widest text-slate-500">${k}</div><div class="text-white">${v}</div></div>`;
+  $('mem-summary').innerHTML = cell('Used', `${r.ram.usedGB} / ${r.ram.totalGB} GB`) + cell('Free', `${r.ram.availGB} GB`) + cell('Usage', `${r.ram.percent}%`) +
+    cell(r.commit ? 'Committed' : 'Peak', r.commit ? `${r.commit.usedGB} / ${r.commit.limitGB} GB` : `${r.stats.peakPercent}%`);
+  $('mem-rows').innerHTML = r.groups.slice(0, 12).map((g: any) => `<tr class="border-t border-white/5"><td class="py-1 text-white">${esc(g.label)}</td><td class="text-slate-400">${KIND[g.category] ?? g.category}</td><td class="text-right font-mono">${g.count}</td><td class="text-right font-mono">${gbs(g.wsMB)}</td><td class="text-right font-mono text-slate-400">${gbs(g.privMB)}</td></tr>`).join('');
+  $('mem-models').innerHTML = r.models.length ? 'Loaded local models: ' + r.models.map((m: any) => `<b>${esc(m.name)}</b> ${gbs(m.sizeMB)}${m.vramMB ? ` (${gbs(m.vramMB)} on GPU)` : ''}`).join(', ') : 'No local language model is loaded right now.';
+  $('mem-advice').innerHTML = (r.advice.length ? r.advice : ['Memory use looks normal.']).map((a: string) => `<li>${esc(a)}</li>`).join('') +
+    (r.stats.samples ? `<li>Peak this session ${r.stats.peakPercent}%${r.stats.avg1hPercent != null ? `, last-hour average ${r.stats.avg1hPercent}%` : ''}.</li>` : '');
+  const c = $('mem-chart') as HTMLCanvasElement, pts: { percent: number }[] = r.series ?? [];
+  const w = (c.width = c.clientWidth * devicePixelRatio), h = (c.height = c.clientHeight * devicePixelRatio), g2 = c.getContext('2d')!;
+  g2.clearRect(0, 0, w, h);
+  g2.strokeStyle = 'rgba(244,63,94,0.35)'; g2.setLineDash([4, 4]); g2.beginPath(); const y90 = h - (90 / 100) * h; g2.moveTo(0, y90); g2.lineTo(w, y90); g2.stroke(); g2.setLineDash([]);
+  if (pts.length > 1) { g2.strokeStyle = '#22d3ee'; g2.lineWidth = 1.5 * devicePixelRatio; g2.beginPath(); pts.forEach((p, i) => { const x = (i / (pts.length - 1)) * w, y = h - (p.percent / 100) * h; if (i) g2.lineTo(x, y); else g2.moveTo(x, y); }); g2.stroke(); }
+  else { g2.fillStyle = '#64748b'; g2.font = `${11 * devicePixelRatio}px monospace`; g2.fillText('history builds up while S.A.M.M.I. runs (one point per minute)', 8 * devicePixelRatio, h / 2); }
+}
+async function openMemory() {
+  $('memory').classList.remove('hidden'); $('mem-advice').innerHTML = '<li>Measuring…</li>';
+  try { renderMemory(await bridge.memoryReport()); } catch (e: any) { toast('Memory report failed: ' + (e?.message ?? e)); }
+}
+$('ram-card').addEventListener('click', openMemory);
+$('mem-refresh').addEventListener('click', openMemory);
+$('mem-close').addEventListener('click', () => $('memory').classList.add('hidden'));
+$('memory').addEventListener('mousedown', (e) => { if (e.target === $('memory')) $('memory').classList.add('hidden'); });
+$('mem-resmon').addEventListener('click', () => bridge.submitText ? bridge.submitText('open resource monitor', 'typed') : undefined);
+$('mem-optimize').addEventListener('click', async () => {
+  const b = $('mem-optimize') as HTMLButtonElement; b.disabled = true; b.textContent = 'Optimizing…';
+  try { const r = await bridge.optimizeMemory(); renderMemory(r); toast(r.unloaded?.length ? `Unloaded ${r.unloaded.join(', ')}` : 'Nothing of mine was loaded'); }
+  catch (e: any) { toast('Optimize failed: ' + (e?.message ?? e)); }
+  finally { b.disabled = false; b.textContent = 'Optimize S.A.M.M.I.'; }
+});
+
 // ------------------------------------------------------------------ events from main
 bridge.onEvent((ev: HudEvent) => {
   switch (ev.type) {
@@ -664,6 +702,7 @@ bridge.onEvent((ev: HudEvent) => {
       break;
     }
     case 'toast': toast(String(ev.payload)); break;
+    case 'memory': renderMemory(ev.payload); break;
     case 'studio': studio.status(String((ev.payload as any)?.status ?? '')); break;
     case 'visibility': core.setVisible(!!ev.payload); break;
     case 'listen': if (mic.pttHeld || recordingNow) pttUp(); else { pttDown().then(() => { mic.pttHeld = false; }); } break; // global hotkey: auto-stop on silence

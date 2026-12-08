@@ -122,7 +122,7 @@ export interface PublicSettings {
 }
 
 export interface HudEvent {
-  type: 'state' | 'log' | 'log-update' | 'telemetry' | 'approval' | 'approval-clear' | 'speak' | 'speak-audio' | 'stop-speaking' | 'settings' | 'toast' | 'demo' | 'camera-request' | 'listen' | 'visibility' | 'media' | 'studio';
+  type: 'state' | 'log' | 'log-update' | 'telemetry' | 'approval' | 'approval-clear' | 'speak' | 'speak-audio' | 'stop-speaking' | 'settings' | 'toast' | 'demo' | 'camera-request' | 'listen' | 'visibility' | 'media' | 'studio' | 'memory';
   payload: unknown;
 }
 
@@ -142,6 +142,8 @@ export interface SammiBridge {
   installVoice(): Promise<{ ok: boolean; message: string }>;
   openExternal(url: string): Promise<void>;
   unloadModels(): Promise<string[]>;
+  memoryReport(): Promise<any>;
+  optimizeMemory(): Promise<any>;
   openMediaFolder(): Promise<void>;
   previewVoice(lang?: 'en' | 'bn'): Promise<{ engine: string }>;
   installKokoro(): Promise<{ ok: boolean; message: string }>;

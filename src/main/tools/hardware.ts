@@ -5,6 +5,9 @@ import type { ToolDef } from './registry';
 import { runPS, runPSJson, psq } from '../ps';
 import { telemetry } from '../telemetry';
 import { paths } from '../paths';
+import { diagnoseMemory } from '../memdiag';
+import { ollama } from '../providers/ollama';
+import { imageEngine } from '../media/engine';
 
 const arr = <T>(x: T | T[] | null | undefined): T[] => (x == null ? [] : Array.isArray(x) ? x : [x]);
 
@@ -47,10 +50,37 @@ export const hardwareTools: ToolDef[] = [
     },
   },
   {
+    name: 'memory_report', domain: 'hardware', description: 'Diagnose high RAM use: measured totals, the programs using the most memory (grouped, with process counts), the models S.A.M.M.I. has loaded, steadily growing programs (possible leaks), session peak/average, and what can safely be freed.',
+    parameters: { type: 'object', properties: {} }, tier: 1, describe: () => 'Diagnose memory usage',
+    examples: ['What is eating my RAM?', 'Why is my memory usage so high?', 'Show me the top memory-consuming processes', 'kon app beshi memory nicche?'],
+    run: async () => {
+      const r = await diagnoseMemory();
+      return { ok: true, data: r, summary: r.text + ' (Measured just now from Windows. Memory shared between processes of one program is counted once per process, so per-program totals are approximate.)' };
+    },
+  },
+  {
+    name: 'optimize_memory', domain: 'hardware', description: 'Free memory S.A.M.M.I. itself holds: unload her local language model(s) and the image engine checkpoint from RAM/VRAM. Never closes or touches other applications. Reports measured RAM/VRAM before and after.',
+    parameters: { type: 'object', properties: {} }, tier: 1, describe: () => 'Unload the models S.A.M.M.I. has loaded, to free memory',
+    examples: ['Optimize your memory usage', 'Unload unnecessary models', 'Free up your RAM'],
+    run: async () => {
+      const before = await telemetry.snapshot();
+      const names = await ollama.unloadAll().catch(() => [] as string[]);
+      let img = false;
+      try { await imageEngine.unload(); img = !!imageEngine.pid; } catch { /* engine not running */ }
+      await new Promise((r) => setTimeout(r, 2500)); // let Windows reclaim the pages before measuring again
+      (telemetry as any).latest = null;
+      const after = await telemetry.snapshot();
+      const vram = (t: any) => (t.gpu?.vramUsedMB != null ? `${t.gpu.vramUsedMB} MB VRAM` : 'VRAM n/a');
+      const freed = Math.round((before.ram.usedGB - after.ram.usedGB) * 10) / 10;
+      if (!names.length && !img) return { ok: true, data: { before, after }, summary: `Nothing of mine was loaded, so there was nothing to unload. RAM is ${after.ram.percent}% (${after.ram.usedGB}/${after.ram.totalGB} GB). The memory is being used by other programs; ask for a memory report to see which.` };
+      return { ok: true, data: { before, after, unloaded: names, imageEngine: img }, summary: `Unloaded ${[...names, ...(img ? ['image engine checkpoint'] : [])].join(', ')}. RAM ${before.ram.usedGB} → ${after.ram.usedGB} GB (${freed >= 0 ? freed + ' GB freed' : 'other apps grew meanwhile'}), ${vram(before)} → ${vram(after)}. No other apps were touched.` };
+    },
+  },
+  {
     name: 'top_processes', domain: 'hardware', description: 'List the top processes by CPU or memory usage.',
     parameters: { type: 'object', properties: { sort: { type: 'string', enum: ['cpu', 'memory'], default: 'memory' }, count: { type: 'integer', minimum: 1, maximum: 30, default: 8 } } },
     tier: 1, describe: () => 'List top processes',
-    examples: ['What is eating my RAM?', 'Top CPU processes', 'kon app beshi memory nicche?'],
+    examples: ['Top CPU processes', 'Which processes use the most CPU?'],
     run: async (a: any) => {
       const script = a.sort === 'cpu'
         ? `$n=(Get-CimInstance Win32_ComputerSystem).NumberOfLogicalProcessors; @(Get-CimInstance Win32_PerfFormattedData_PerfProc_Process | Where-Object { $_.Name -notin '_Total','Idle' } | Sort-Object PercentProcessorTime -Descending | Select-Object -First ${a.count} @{n='Name';e={$_.Name}}, @{n='Id';e={$_.IDProcess}}, @{n='CPU';e={[math]::Round($_.PercentProcessorTime/$n,1)}}, @{n='MemMB';e={[math]::Round($_.WorkingSetPrivate/1MB)}}) | ConvertTo-Json -Compress`

@@ -30,7 +30,7 @@ export interface Settings {
   /** How Sammy addresses the user, comma-separated — picked by mood (e.g. "Ahnaf, Boss, Babe"). */
   addressAs: string;
   location: string; // for weather default
-  watchdog: { cpuTempC: number; gpuTempC: number; ramPercent: number };
+  watchdog: { cpuTempC: number; gpuTempC: number; ramPercent: number; /** At ≥95 % and while Sammy is idle, unload her own local models automatically (never touches other apps). */ ramAutoOptimize: boolean };
   routines: { thermalWatchdog: boolean; ramWatchdog: boolean; dailyBrief: boolean; dailyBriefTime: string };
   safeApps: string[];
   /** offline = local only · online = cloud LLM + web + cloud media · hybrid = local for system tasks, cloud/web when available */
@@ -137,7 +137,7 @@ export const DEFAULT_SETTINGS: Settings = {
   userName: 'Ahnaf Khan Sadaf',
   addressAs: 'Ahnaf, Boss, Babe',
   location: 'Dhaka',
-  watchdog: { cpuTempC: 90, gpuTempC: 85, ramPercent: 92 },
+  watchdog: { cpuTempC: 90, gpuTempC: 85, ramPercent: 90, ramAutoOptimize: true },
   routines: { thermalWatchdog: true, ramWatchdog: true, dailyBrief: false, dailyBriefTime: '09:00' },
   networkMode: 'hybrid',
   thermalMode: 'balanced',

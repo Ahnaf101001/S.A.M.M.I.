@@ -11,7 +11,7 @@ describe('tool registry', () => {
   test('domain coverage matches spec', () => {
     const count = (d: string) => reg.list().filter((t) => t.domain === d).length;
     assert.equal(count('os'), 8, 'Window & OS');
-    assert.equal(count('hardware'), 8, 'Hardware & optimization');
+    assert.equal(count('hardware'), 10, 'Hardware & optimization (incl. memory_report, optimize_memory)');
     assert.equal(count('memory'), 9, 'Memory vault (incl. list / forget)');
     assert.equal(count('developer'), 5, 'Developer');
     assert.equal(count('web'), 4, 'Web');
