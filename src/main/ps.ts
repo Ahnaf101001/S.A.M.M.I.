@@ -45,9 +45,28 @@ export async function runPSJson<T = any>(script: string, timeoutMs = 20000): Pro
   try { return JSON.parse(out) as T; } catch { throw new Error('Could not parse PowerShell output: ' + out.slice(0, 300)); }
 }
 
+// ------------------------------------------------------------------ emergency stop
+/** Every PowerShell / shell process the tools start (automation, scripts) — killed by the emergency stop. */
+const live = new Set<number>();
+let blockedUntil = 0;
+
+/** Kill every running tool process and refuse new ones for `blockMs`. Returns how many were killed. */
+export function haltProcesses(blockMs = 5000): number {
+  blockedUntil = Date.now() + blockMs;
+  const pids = [...live];
+  live.clear();
+  for (const pid of pids) killTree(pid);
+  return pids.length;
+}
+export function processesBlocked() { return Date.now() < blockedUntil; }
+export function liveProcessCount() { return live.size; }
+
 export function runProcess(cmd: string, args: string[], timeoutMs = 20000, cwd?: string): Promise<RunResult> {
+  if (processesBlocked()) return Promise.resolve({ code: -1, stdout: '', stderr: 'Stopped by the emergency stop — no new commands for a few seconds.', timedOut: false });
   return new Promise((resolve) => {
     const child = spawn(cmd, args, { windowsHide: true, cwd });
+    if (child.pid) live.add(child.pid);
+    child.on('exit', () => { if (child.pid) live.delete(child.pid); });
     let stdout = '', stderr = '', timedOut = false;
     const timer = setTimeout(() => { timedOut = true; killTree(child.pid); }, timeoutMs);
     child.stdout.on('data', (d) => { if (stdout.length < 2_000_000) stdout += d.toString('utf8'); });

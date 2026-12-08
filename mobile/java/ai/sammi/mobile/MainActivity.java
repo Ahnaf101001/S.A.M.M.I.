@@ -6,6 +6,8 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.net.Uri;
+import android.net.http.SslCertificate;
+import android.net.http.SslError;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.VibrationEffect;
@@ -14,6 +16,7 @@ import android.speech.RecognizerIntent;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.Voice;
 import android.webkit.JavascriptInterface;
+import android.webkit.SslErrorHandler;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
@@ -28,6 +31,18 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.security.cert.CertificateException;
+import java.security.cert.X509Certificate;
+import java.util.HashMap;
+import java.util.Map;
+import javax.net.ssl.HostnameVerifier;
+import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLSocketFactory;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509TrustManager;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.Locale;
@@ -39,6 +54,8 @@ import java.util.concurrent.Executors;
  * S.A.M.M.I. Mobile & PC Remote.
  * A WebView hosts the HUD-style UI (assets/www); this activity provides the native bridge:
  * HTTP (no CORS / cleartext limits), Android speech recognition, text-to-speech, preferences and vibration.
+ * The PC link is HTTPS with a self-signed certificate made on the PC; the app trusts exactly that certificate by its
+ * SHA-256 fingerprint (from the pairing QR code), never "any certificate".
  */
 public class MainActivity extends Activity {
     private static final int REQ_SPEECH = 42;
@@ -76,6 +93,18 @@ public class MainActivity extends Activity {
                 if ("sammi".equals(u.getScheme())) { deliverLink(u.toString()); return true; }
                 openExternal(u.toString());
                 return true;
+            }
+            /** Pictures from the PC (<img src="https://pc/...">): allow only the PC's pinned certificate. */
+            @Override
+            public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError error) {
+                try {
+                    String fp = prefs.getString("pcFp", "");
+                    Uri u = Uri.parse(error.getUrl()), pc = Uri.parse(prefs.getString("pcUrl", ""));
+                    Bundle b = SslCertificate.saveState(error.getCertificate());
+                    byte[] der = b == null ? null : b.getByteArray("x509-certificate");
+                    if (!fp.isEmpty() && der != null && u.getHost() != null && u.getHost().equals(pc.getHost()) && u.getPort() == pc.getPort() && sha256Hex(der).equalsIgnoreCase(fp)) { handler.proceed(); return; }
+                } catch (Exception ignored) { }
+                handler.cancel();
             }
             @Override
             public void onPageFinished(WebView view, String url) { pageReady = true; if (pendingLink != null) { String l = pendingLink; pendingLink = null; deliverLink(l); } }
@@ -131,6 +160,37 @@ public class MainActivity extends Activity {
         } catch (Exception e) { return null; }
     }
 
+    static String sha256Hex(byte[] data) throws Exception {
+        byte[] h = MessageDigest.getInstance("SHA-256").digest(data);
+        StringBuilder sb = new StringBuilder();
+        for (byte x : h) sb.append(String.format(Locale.ROOT, "%02x", x));
+        return sb.toString();
+    }
+
+    private final Map<String, SSLSocketFactory> pinned = new HashMap<>();
+    /** TLS that accepts only the certificate whose SHA-256 (of its DER encoding) equals `fp`. */
+    private synchronized SSLSocketFactory pinnedFactory(final String fp) throws Exception {
+        SSLSocketFactory f = pinned.get(fp);
+        if (f != null) return f;
+        TrustManager tm = new X509TrustManager() {
+            @Override public void checkClientTrusted(X509Certificate[] chain, String authType) throws CertificateException { throw new CertificateException("client certificates are not used"); }
+            @Override public void checkServerTrusted(X509Certificate[] chain, String authType) throws CertificateException {
+                if (chain == null || chain.length == 0) throw new CertificateException("no certificate");
+                String got;
+                try { got = sha256Hex(chain[0].getEncoded()); } catch (Exception e) { throw new CertificateException(e); }
+                if (!got.equalsIgnoreCase(fp)) throw new CertificateException("PC certificate changed (fingerprint mismatch) — pair again with the QR code");
+            }
+            @Override public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
+        };
+        SSLContext ctx = SSLContext.getInstance("TLS");
+        ctx.init(null, new TrustManager[] { tm }, new SecureRandom());
+        f = ctx.getSocketFactory();
+        pinned.put(fp, f);
+        return f;
+    }
+    /** The certificate is identified by its pinned fingerprint, so the host name (a LAN IP) is not checked again. */
+    private static final HostnameVerifier PIN_HOSTS = (host, session) -> true;
+
     private static String readAll(InputStream in) throws java.io.IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         byte[] buf = new byte[16384];
@@ -144,12 +204,27 @@ public class MainActivity extends Activity {
     public class Bridge {
         @JavascriptInterface
         public void http(final String id, final String method, final String url, final String headersJson, final String body, final int timeoutMs) {
+            request(id, method, url, headersJson, body, timeoutMs, null);
+        }
+
+        /** HTTPS to the PC, trusting only the certificate with this SHA-256 fingerprint. */
+        @JavascriptInterface
+        public void httpPinned(final String id, final String method, final String url, final String headersJson, final String body, final int timeoutMs, final String fp) {
+            if (fp == null || !fp.matches("[0-9a-fA-F]{64}") || !url.startsWith("https://")) { js("window.__nativeHttp(" + JSONObject.quote(id) + ",0," + JSONObject.quote("invalid pinned request") + ")"); return; }
+            request(id, method, url, headersJson, body, timeoutMs, fp);
+        }
+
+        private void request(final String id, final String method, final String url, final String headersJson, final String body, final int timeoutMs, final String fp) {
             pool.execute(() -> {
                 int status = 0;
                 String text;
                 HttpURLConnection c = null;
                 try {
                     c = (HttpURLConnection) new URL(url).openConnection();
+                    if (fp != null && c instanceof HttpsURLConnection) {
+                        ((HttpsURLConnection) c).setSSLSocketFactory(pinnedFactory(fp));
+                        ((HttpsURLConnection) c).setHostnameVerifier(PIN_HOSTS);
+                    }
                     c.setRequestMethod(method);
                     c.setConnectTimeout(Math.min(timeoutMs, 10000));
                     c.setReadTimeout(Math.max(timeoutMs, 1000));

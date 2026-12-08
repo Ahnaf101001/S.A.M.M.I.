@@ -60,7 +60,7 @@ export interface LocalPlan {
  *  → 4× AI upscaler (tiled, so it fits in 4 GB) → exact resize to the target.
  * lowMemory skips the hires pass at very large targets' base sizes beyond what a 4 GB card can denoise comfortably.
  */
-export function planLocal(target: { width: number; height: number }, native: 512 | 1024, opts: { upscaler: boolean; lowMemory: boolean; baseOverride?: number }): LocalPlan {
+export function planLocal(target: { width: number; height: number }, native: 512 | 1024, opts: { upscaler: boolean; lowMemory: boolean; baseOverride?: number; noHires?: boolean }): LocalPlan {
   const ratio = target.width / target.height;
   const nativePx = opts.baseOverride ?? native;
   // base pass: native size, but never larger than the target itself
@@ -71,7 +71,7 @@ export function planLocal(target: { width: number; height: number }, native: 512
   // hires fix when the target is clearly bigger than the base pass (and the card can take the second pass)
   const maxHiresLong = opts.lowMemory ? (native === 1024 ? 1280 : 1152) : native === 1024 ? 1792 : 1280;
   let hires = 1;
-  if (tLong >= bLong * 1.4) hires = Math.min(1.5, maxHiresLong / bLong);
+  if (tLong >= bLong * 1.4 && !opts.noHires) hires = Math.min(1.5, maxHiresLong / bLong);
   if (hires < 1.2) hires = 1;
   const decoded = hires > 1 ? { width: r8(base.width * hires), height: r8(base.height * hires) } : base;
   const dLong = Math.max(decoded.width, decoded.height);

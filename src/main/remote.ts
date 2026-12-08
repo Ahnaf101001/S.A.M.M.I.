@@ -1,5 +1,9 @@
-// Companion API for the S.A.M.M.I. Android app (LAN / tunnel). Disabled by default; every call needs the access key.
+// Companion API for the S.A.M.M.I. Android app (LAN / tunnel). Disabled by default; every call needs a key.
+// Encrypted by default: the full API runs on HTTPS (port + 1) with a self-signed certificate the app pins by its SHA-256
+// fingerprint (delivered in the pairing QR code). The plain HTTP port only serves the QR landing page and /api/ping,
+// unless the user explicitly allows old unencrypted apps. Each paired phone gets its own token, which can be revoked.
 import * as http from 'http';
+import * as https from 'https';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -24,6 +28,36 @@ export interface RemoteDeps {
   paired?: (ip: string) => void;
   /** The user's remembered preferences + profile, so the phone's standalone mode knows them too (read-only). */
   memory?: () => { userName: string; addressAs: string; facts: string[] };
+  /** Paired phones (token hashes only) and how to add one. */
+  devices?: () => RemoteDevice[];
+  addDevice?: (d: RemoteDevice) => void;
+  /** Accept the full API over plain HTTP too (old app versions). */
+  allowPlain?: () => boolean;
+}
+
+export interface RemoteDevice { id: string; name: string; tokenHash: string; createdAt: string; ip: string }
+export interface RemoteTls { pfx: Buffer; passphrase: string; fingerprint: string }
+
+export const hashToken = (t: string) => crypto.createHash('sha256').update(t).digest('hex');
+
+/** The device whose token this is (constant-time compare of SHA-256 hashes), or null. */
+export function deviceFor(token: string | undefined | null, devices: RemoteDevice[]): RemoteDevice | null {
+  if (!token) return null;
+  const h = Buffer.from(hashToken(token), 'hex');
+  let hit: RemoteDevice | null = null;
+  for (const d of devices) {
+    const b = Buffer.from(d.tokenHash, 'hex');
+    if (b.length === h.length && crypto.timingSafeEqual(b, h)) hit = d;
+  }
+  return hit;
+}
+
+/** A readable name for a newly paired phone. */
+export function deviceName(given: unknown, ua: string | undefined, n: number): string {
+  const g = String(given ?? '').replace(/[^\p{L}\p{N} ._()'-]/gu, '').trim().slice(0, 40);
+  if (g) return g;
+  const m = (ua ?? '').match(/Android [\d.]+;\s*([^;)]+?)(?:\s+Build|\))/);
+  return m ? m[1].trim().slice(0, 40) : `Phone ${n}`;
 }
 
 interface Buffered { seq: number; ev: HudEvent }
@@ -46,6 +80,11 @@ export function lanAddresses(): string[] {
 
 export class RemoteServer {
   private server: http.Server | null = null;
+  private secure: https.Server | null = null;
+  private tls: RemoteTls | null = null;
+  /** HTTPS port (port + 1) while encryption is on, else 0 */
+  tlsPort = 0;
+  private seen = new Map<string, number>();
   private buf: Buffered[] = [];
   private seq = 0;
   private waiters = new Set<() => void>();
@@ -58,19 +97,19 @@ export class RemoteServer {
   newPin(ttlMs = 10 * 60_000) { this.pairing = { pin: String(crypto.randomInt(0, 1_000_000)).padStart(6, '0'), expiresAt: Date.now() + ttlMs, tries: 0 }; return { ...this.pairing }; }
   get pin() { return this.pairing && this.pairing.expiresAt > Date.now() ? { pin: this.pairing.pin, expiresAt: this.pairing.expiresAt } : null; }
 
-  /** QR payload: an http link any phone camera opens; that page hands off to the app (sammi://pair?u=…&p=…). */
+  /** QR payload: an http link any phone camera opens; that page hands off to the app (sammi://pair?u=…&p=…&fp=…). */
   static pairLink(url: string, pin: string) { return `${url.replace(/\/+$/, '')}/pair?p=${pin}`; }
-  /** Deep link the Android app handles. */
-  static appLink(url: string, pin: string) { return `sammi://pair?u=${encodeURIComponent(url.replace(/\/+$/, ''))}&p=${pin}`; }
+  /** Deep link the Android app handles (`fp` = certificate SHA-256 the app pins). */
+  static appLink(url: string, pin: string, fp = '') { return `sammi://pair?u=${encodeURIComponent(url.replace(/\/+$/, ''))}&p=${pin}${fp ? `&fp=${fp}` : ''}`; }
 
-  /** Landing page for the QR code (no secrets on it — only the PIN that was already in the QR). */
-  static pairPage(base: string, pin: string, valid: boolean) {
-    const app = RemoteServer.appLink(base, pin);
-    const intent = `intent://pair?u=${encodeURIComponent(base)}&p=${pin}#Intent;scheme=sammi;package=ai.sammi.mobile;end`;
+  /** Landing page for the QR code (no secrets on it — only the PIN that was already in the QR, and the public fingerprint). */
+  static pairPage(base: string, pin: string, valid: boolean, fp = '') {
+    const app = RemoteServer.appLink(base, pin, fp);
+    const intent = `intent://pair?u=${encodeURIComponent(base)}&p=${pin}${fp ? `&fp=${fp}` : ''}#Intent;scheme=sammi;package=ai.sammi.mobile;end`;
     const e = (s: string) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]!));
     return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Pair with S.A.M.M.I.</title>
 <style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#030812;color:#e0f7ff;font:16px system-ui,sans-serif;text-align:center}main{padding:28px;max-width:360px}h1{font-size:20px;letter-spacing:.25em;color:#67e8f9}a.btn{display:block;margin:22px 0 10px;padding:14px;border-radius:12px;background:#22d3ee;color:#031018;font-weight:700;text-decoration:none}code{font-size:28px;letter-spacing:.3em;color:#fde68a}small{color:#94a3b8}</style></head>
-<body><main><h1>S.A.M.M.I.</h1>${valid ? `<p>Pair this phone with your PC</p><a class="btn" href="${e(intent)}">Open in the S.A.M.M.I. app</a><a href="${e(app)}" style="color:#67e8f9">sammi:// link</a><p><small>Or in the app: Settings → Pair with PIN</small></p><p><small>Address</small><br>${e(base)}</p><p><small>PIN</small><br><code>${e(pin)}</code></p>`
+<body><main><h1>S.A.M.M.I.</h1>${valid ? `<p>Pair this phone with your PC</p><a class="btn" href="${e(intent)}">Open in the S.A.M.M.I. app</a><a href="${e(app)}" style="color:#67e8f9">sammi:// link</a><p><small>Or in the app: Settings → Pair with PIN</small></p><p><small>Address</small><br>${e(base)}</p><p><small>PIN</small><br><code>${e(pin)}</code></p>${fp ? `<p><small>Encrypted · certificate</small><br><small>${e((fp.slice(0, 16).match(/.{4}/g) ?? []).join(' ').toUpperCase())}</small></p>` : ''}`
       : '<p>This pairing PIN has expired or was already used.</p><p><small>On the PC: Settings → Phone App → New PIN, then scan again.</small></p>'}</main></body></html>`;
   }
 
@@ -90,22 +129,35 @@ export class RemoteServer {
   eventsSince(since: number) { return this.buf.filter((b) => b.seq > since); }
   get lastSeq() { return this.seq; }
 
-  start(port: number, host = '0.0.0.0'): Promise<number> {
-    return new Promise((resolve, reject) => {
-      if (this.server) return resolve(this.port);
-      const srv = http.createServer((req, res) => this.handle(req, res).catch((e) => { try { this.json(res, 500, { error: String(e?.message ?? e) }); } catch { /* closed */ } }));
-      srv.on('error', reject);
-      srv.listen(port, host, () => { this.server = srv; this.port = (srv.address() as any).port; resolve(this.port); });
-    });
+  /** Start the plain port and, with `tls`, the encrypted API on port + 1 (port 0 = any free ports, for tests). */
+  async start(port: number, host = '0.0.0.0', tls?: RemoteTls | null): Promise<number> {
+    if (this.server) return this.port;
+    const handler = (secure: boolean) => (req: http.IncomingMessage, res: http.ServerResponse) => this.handle(req, res, secure).catch((e) => { try { this.json(res, 500, { error: String(e?.message ?? e) }); } catch { /* closed */ } });
+    const listen = (srv: http.Server | https.Server, p: number) => new Promise<number>((resolve, reject) => { srv.once('error', reject); srv.listen(p, host, () => { srv.off('error', reject); resolve((srv.address() as any).port); }); });
+    const plain = http.createServer(handler(false));
+    this.port = await listen(plain, port);
+    this.server = plain;
+    if (tls) {
+      try {
+        const sec = https.createServer({ pfx: tls.pfx, passphrase: tls.passphrase, minVersion: 'TLSv1.2' }, handler(true));
+        this.tlsPort = await listen(sec, port ? this.port + 1 : 0);
+        this.secure = sec; this.tls = tls;
+      } catch (e) { this.stop(); throw e; }
+    }
+    return this.port;
   }
 
   stop() {
     for (const w of this.waiters) w();
     this.waiters.clear();
-    this.server?.close();
-    this.server?.closeAllConnections?.();
-    this.server = null;
+    for (const s of [this.server, this.secure]) { s?.close(); s?.closeAllConnections?.(); }
+    this.server = null; this.secure = null; this.tls = null; this.tlsPort = 0;
   }
+
+  get encrypted() { return !!this.secure; }
+  get fingerprint() { return this.tls?.fingerprint ?? ''; }
+  /** When each paired phone last called (ms epoch). */
+  lastSeen(id: string) { return this.seen.get(id) ?? 0; }
 
   get running() { return !!this.server; }
 
@@ -122,18 +174,28 @@ export class RemoteServer {
     });
   }
 
-  private async handle(req: http.IncomingMessage, res: http.ServerResponse) {
+  /** https://<host>:<tlsPort> for the host the phone used to reach us. */
+  private secureBase(hostHeader: string | undefined) {
+    const host = (hostHeader ?? 'localhost').replace(/:\d+$/, '').replace(/[^\w.:\[\]-]/g, '');
+    return `https://${host}:${this.tlsPort}`;
+  }
+
+  private async handle(req: http.IncomingMessage, res: http.ServerResponse, secure = false) {
     const url = new URL(req.url ?? '/', 'http://x');
     const ip = req.socket.remoteAddress ?? '?';
     if (req.method === 'OPTIONS') { res.writeHead(204, { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'Authorization, Content-Type', 'Access-Control-Allow-Methods': 'GET, POST' }); return res.end(); }
-    if (url.pathname === '/api/ping') return this.json(res, 200, { ok: true, name: 'S.A.M.M.I.', api: 2, pairing: !!this.pin });
+    if (url.pathname === '/api/ping') return this.json(res, 200, { ok: true, name: 'S.A.M.M.I.', api: 3, pairing: !!this.pin, secure, tls: this.secure ? { port: this.tlsPort, fp: this.fingerprint } : null });
 
     if (req.method === 'GET' && url.pathname === '/pair') {
       const pin = String(url.searchParams.get('p') ?? '').replace(/\D/g, '').slice(0, 6);
-      const base = `http://${req.headers.host ?? 'localhost:' + this.port}`;
+      const base = this.secure ? this.secureBase(req.headers.host) : `http://${req.headers.host ?? 'localhost:' + this.port}`;
       const valid = !!this.pin && pin.length === 6; // never reveals whether the PIN is right (that check is rate-limited in /api/pair)
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
-      return res.end(RemoteServer.pairPage(base, pin, valid));
+      return res.end(RemoteServer.pairPage(base, pin, valid, this.fingerprint));
+    }
+    // With encryption on, everything below (PIN exchange, keys, chat, screen, media) is HTTPS-only.
+    if (this.secure && !secure && !this.d.allowPlain?.()) {
+      return this.json(res, 426, { error: 'This PC now uses an encrypted connection. Update the S.A.M.M.I. app (1.3.2 or later) and pair again with the QR code.', tls: { port: this.tlsPort, fp: this.fingerprint } });
     }
     // --- PIN pairing: exchange the one-time PIN for the access key (no key needed for this call)
     if (req.method === 'POST' && url.pathname === '/api/pair') {
@@ -152,16 +214,27 @@ export class RemoteServer {
       }
       this.pairing = null; // single use
       this.failures.delete(ip);
-      this.d.log?.(`remote: phone paired from ${ip}`);
+      // a fresh token for this phone (only its hash is stored); falls back to the shared key without a device store
+      let key = this.d.key(), deviceId = '';
+      if (this.d.addDevice) {
+        key = crypto.randomBytes(24).toString('base64url');
+        deviceId = 'dev_' + crypto.randomBytes(5).toString('hex');
+        const name = deviceName(b.name, req.headers['user-agent'], (this.d.devices?.().length ?? 0) + 1);
+        this.d.addDevice({ id: deviceId, name, tokenHash: hashToken(key), createdAt: new Date().toISOString(), ip });
+        this.seen.set(deviceId, Date.now());
+      }
+      this.d.log?.(`remote: phone paired from ${ip}${deviceId ? ` as ${deviceId}` : ''}${secure ? ' (encrypted)' : ' (UNENCRYPTED)'}`);
       this.d.paired?.(ip);
-      return this.json(res, 200, { ok: true, key: this.d.key(), name: 'S.A.M.M.I.' });
+      return this.json(res, 200, { ok: true, key, deviceId, name: 'S.A.M.M.I.', secure });
     }
 
     // --- auth (Bearer header, or ?key= for <img>/<video> URLs) with lock-out after repeated failures
     const f = this.failures.get(ip);
     if (f && f.until > Date.now()) return this.json(res, 429, { error: 'too many attempts — wait a minute' });
     const auth = (req.headers.authorization ?? '').replace(/^Bearer\s+/i, '') || url.searchParams.get('key');
-    if (!keyMatches(auth, this.d.key())) {
+    const dev = deviceFor(auth, this.d.devices?.() ?? []);
+    if (dev) this.seen.set(dev.id, Date.now());
+    if (!dev && !keyMatches(auth, this.d.key())) {
       const n = (f?.n ?? 0) + 1;
       this.failures.set(ip, { n, until: n >= 8 ? Date.now() + 60_000 : 0 });
       if (n >= 8) this.d.log?.(`remote: locked out ${ip} after ${n} bad keys`);

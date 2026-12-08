@@ -3,9 +3,10 @@ import * as os from 'os';
 import * as path from 'path';
 import type { MediaItem, NetworkMode } from '../../shared/types';
 import { loadSettings } from '../config';
-import { Aspect, ASPECTS, aspectOf, sizeFor, composePrompt, saveMedia, resolveMediaFile, ImageRequest, VideoRequest, MediaResult } from './common';
+import { Aspect, ASPECTS, aspectOf, sizeFor, composePrompt, saveMedia, resolveMediaFile, ImageRequest, VideoRequest, MediaResult, MediaParams } from './common';
 import { Quality, QUALITIES, targetSize, baseSize, ratioOf, imageDims } from './quality';
-import { comfyAvailable, a1111Available, comfyImage, comfyVideo, a1111Image, comfyUpscale, comfyImg2Img, lanczosResize, ffmpegPath, storyboardVideo, storyboardShots, offlineSketch } from './local';
+import { comfyAvailable, a1111Available, comfyImage, comfyVideo, a1111Image, comfyUpscale, comfyImg2Img, comfyMasked, a1111Img2Img, padForOutpaint, cleanPad, Pad, SamplerTune, lanczosResize, ffmpegPath, storyboardVideo, storyboardShots, offlineSketch } from './local';
+import { applyProfile, cleanTune, UserProfile, USER_PROFILES } from './profile';
 import { cloudImage, cloudVideo, cloudKeys, freeImage, CloudImage, CloudVideo } from './cloud';
 import { imageEngine } from './engine';
 import { checkPrompt, SAFE_NEGATIVE, MATURE_NEGATIVE, ADULT_GUARD, refusalLine } from './safety';
@@ -20,7 +21,11 @@ export interface MediaEnv {
   lang?: 'en' | 'bn';
 }
 
-export interface ImageArgs { prompt: string; negative_prompt?: string; style?: string; aspect?: Aspect; width?: number; height?: number; quality?: Quality; engine?: 'auto' | 'local' | 'cloud'; provider?: CloudImage; seed?: number }
+export interface ImageArgs {
+  prompt: string; negative_prompt?: string; style?: string; aspect?: Aspect; width?: number; height?: number; quality?: Quality; engine?: 'auto' | 'local' | 'cloud'; provider?: CloudImage; seed?: number;
+  /** Studio overrides for local engines (cloud engines ignore them): sampler / scheduler ids (ComfyUI names), steps, CFG, profile */
+  sampler?: string; scheduler?: string; steps?: number; cfg?: number; profile?: UserProfile;
+}
 export interface VideoArgs { prompt: string; negative_prompt?: string; style?: string; aspect?: Aspect; seconds?: number; engine?: 'auto' | 'local' | 'cloud'; provider?: CloudVideo; storyboard?: boolean; seed?: number }
 
 /** Thrown when a prompt is refused by the content-safety gate (shown in character, not as a tool error). */
@@ -78,44 +83,60 @@ function imageRequest(a: ImageArgs): { req: ImageRequest; quality: Quality } {
   return { req, quality };
 }
 
-async function localImage(req: ImageRequest, env: MediaEnv): Promise<MediaResult> {
+/** The profile in force: the request's, else Settings → Media Studio → Profile. */
+function profileOf(a: { profile?: UserProfile }): UserProfile {
+  const p = a.profile ?? loadSettings().media.profile;
+  return USER_PROFILES.includes(p) ? p : 'auto';
+}
+
+/** Calibrated sampler settings with the user's Studio choices on top, plus the step count for this profile. */
+function localTune(a: { sampler?: string; scheduler?: string; cfg?: number; steps?: number; profile?: UserProfile }, cal: { cfg?: number; sampler?: string; scheduler?: string; profile?: string; width?: number; steps?: number } | undefined) {
+  const m = loadSettings().media;
+  const prof = applyProfile(profileOf(a), cal, m.steps);
+  const user = cleanTune(a);
+  const tune: SamplerTune = { ...(cal ? { cfg: cal.cfg, sampler: cal.sampler, scheduler: cal.scheduler } : {}), ...(user.cfg != null ? { cfg: user.cfg } : {}), ...(user.sampler ? { sampler: user.sampler } : {}), ...(user.scheduler ? { scheduler: user.scheduler } : {}) };
+  return { prof, tune, steps: user.steps ?? prof.steps, user };
+}
+
+async function localImage(req: ImageRequest, env: MediaEnv, a: ImageArgs = { prompt: req.prompt }): Promise<MediaResult> {
   const m = loadSettings().media;
   const st = { comfyui: await comfyAvailable(m.comfyUrl), a1111: await a1111Available(m.a1111Url) };
   const eng = imageEngine.active ?? imageEngine.best();
   const cal = eng?.manifest;
-  const r: ImageRequest = { ...req };
-  if (cal?.steps) r.steps = cal.steps;
-  // draft = the calibrated native size for this GPU
-  if (!r.target && cal?.width) Object.assign(r, baseSize(cal.width, ratioOf(r.aspect)));
-  const lowMemory = !cal || ['lowvram', 'novram', 'cpu'].includes(cal.profile ?? '');
+  const { prof, tune, steps } = localTune(a, cal);
+  const r: ImageRequest = { ...req, steps };
+  // draft = the profile's native size for this GPU
+  if (!r.target && (prof.baseOverride ?? cal?.width)) Object.assign(r, baseSize(prof.baseOverride ?? cal!.width!, ratioOf(r.aspect)));
   const useComfy = m.localImage === 'a1111' ? false : st.comfyui || (eng?.kind === 'comfyui' && (await comfyAvailable(eng.url)));
   const useA1111 = !useComfy && m.localImage !== 'comfyui' && (st.a1111 || (!!eng && eng.kind !== 'comfyui' && (await a1111Available(eng.url))));
   if (!useComfy && !useA1111) throw new Error('the local image engine is not answering');
   await env.freeGpu?.();
   const t = r.target ?? { width: r.width, height: r.height };
+  const profNote = prof.label === 'Auto' ? '' : ` · ${prof.label} profile`;
   try {
     if (useComfy) {
       const url = st.comfyui ? m.comfyUrl : eng!.url;
       return await comfyImage(url, r, {
-        checkpoint: m.comfyCheckpoint || cal?.checkpoint || undefined, lowMemory, baseOverride: cal?.width,
-        tune: cal ? { cfg: cal.cfg, sampler: cal.sampler, scheduler: cal.scheduler } : undefined,
+        checkpoint: m.comfyCheckpoint || cal?.checkpoint || undefined, lowMemory: prof.lowMemory, baseOverride: prof.baseOverride, noHires: prof.noHires,
+        tune: Object.keys(tune).length ? tune : undefined,
         workflowFile: m.comfyImageWorkflow && fs.existsSync(m.comfyImageWorkflow) ? m.comfyImageWorkflow : undefined,
         signal: env.signal,
-        onPlan: (p, ckpt, up) => env.note(`🎨 Painting locally with ComfyUI · ${ckpt.replace(/\.(safetensors|ckpt)$/i, '')}: ${p.base.width}×${p.base.height}${p.hires > 1 ? ` → hires ${p.decoded.width}×${p.decoded.height}` : ''}${p.upscale === 'model' ? ` → AI upscale (${up})` : ''}${p.upscale !== 'none' ? ` → ${t.width}×${t.height}` : ''}…`),
+        onPlan: (p, ckpt, up) => env.note(`🎨 Painting locally with ComfyUI · ${ckpt.replace(/\.(safetensors|ckpt)$/i, '')}${profNote}: ${p.base.width}×${p.base.height}${p.hires > 1 ? ` → hires ${p.decoded.width}×${p.decoded.height}` : ''}${p.upscale === 'model' ? ` → AI upscale (${up})` : ''}${p.upscale !== 'none' ? ` → ${t.width}×${t.height}` : ''} · ${r.steps} steps${tune.sampler ? ' · ' + tune.sampler : ''}${tune.cfg != null ? ' · CFG ' + tune.cfg : ''}…`),
       });
     }
-    env.note(`🎨 Painting locally with ${eng?.kind === 'forge' ? 'Forge' : 'Automatic1111'} → ${t.width}×${t.height}…`);
-    return await a1111Image(st.a1111 ? m.a1111Url : eng!.url, r, { signal: env.signal, lowMemory, baseOverride: cal?.width });
+    const label = eng?.kind === 'forge' ? 'Forge' : 'Automatic1111';
+    env.note(`🎨 Painting locally with ${label}${profNote} → ${t.width}×${t.height} · ${r.steps} steps…`);
+    return await a1111Image(st.a1111 ? m.a1111Url : eng!.url, r, { signal: env.signal, lowMemory: prof.lowMemory, baseOverride: prof.baseOverride, noHires: prof.noHires, tune, label });
   } finally { imageEngine.touch(); }
 }
 
 async function runStep(step: ImageStep, req: ImageRequest, a: ImageArgs, env: MediaEnv): Promise<MediaResult> {
   const m = loadSettings().media;
   switch (step) {
-    case 'local': return localImage(req, env);
+    case 'local': return localImage(req, env, a);
     case 'local-start': {
       if (!(await imageEngine.ensureRunning(env.note, 240_000, env.signal))) throw new Error('the local image engine did not start (see logs/image-engine.log)');
-      return localImage(req, env);
+      return localImage(req, env, a);
     }
     case 'cloud': {
       const provider: CloudImage = a.provider ?? m.cloudImage;
@@ -200,7 +221,10 @@ export async function generateImage(a: ImageArgs, env: MediaEnv): Promise<{ item
     try {
       const raw = await runStep(step, req, a, env);
       const { res, report } = await fitToTarget(raw, req.target, quality, env, step);
-      return { item: saveMedia('image', res, a.prompt), how: FRIENDLY[step], fallbacks, quality: report };
+      const local = step === 'local' || step === 'local-start';
+      const u = cleanTune(a);
+      const params: MediaParams = { mode: 'txt2img', negative: a.negative_prompt, aspect: req.aspect, quality, seed: req.seed, ...(local ? { ...u, steps: u.steps ?? undefined, profile: profileOf(a) } : {}) };
+      return { item: saveMedia('image', res, a.prompt, params), how: FRIENDLY[step], fallbacks, quality: report };
     } catch (e: any) {
       if (env.signal?.aborted) throw e;
       fallbacks.push(`${FRIENDLY[step]}: ${String(e?.message ?? e).slice(0, 160)}`);
@@ -308,33 +332,103 @@ export { cloudKeys } from './cloud';
 export { imageEngine } from './engine';
 export type { Quality } from './quality';
 
-/** Image-to-image: re-paint an existing picture with a prompt on the local engine (strength 0.2 = touch-up … 0.8 = reimagine). */
-export async function restyleImage(file: string, a: { prompt: string; strength?: number; quality?: Quality }, env: MediaEnv): Promise<{ item: MediaItem; quality: QualityReport }> {
+export interface EditArgs {
+  mode: 'img2img' | 'inpaint' | 'outpaint';
+  prompt: string;
+  /** a gallery file name (or a path) … */
+  file?: string;
+  /** … or picture bytes the user picked in the Studio panel (never saved to the gallery on their own) */
+  data?: Buffer;
+  /** inpaint mask, PNG: white = repaint, black = keep */
+  mask?: Buffer;
+  /** outpaint margins in source pixels */
+  pad?: Partial<Pad>;
+  strength?: number;
+  quality?: Quality;
+  negative_prompt?: string; sampler?: string; scheduler?: string; steps?: number; cfg?: number; seed?: number; profile?: UserProfile;
+}
+
+/** True only for pictures S.A.M.M.I. itself generated (gallery file with a generation sidecar). */
+export function isOwnGeneration(file: string | undefined): boolean {
+  if (!file) return false;
+  const full = resolveMediaFile(file);
+  if (!full || !fs.existsSync(full + '.json')) return false;
+  try { const meta = JSON.parse(fs.readFileSync(full + '.json', 'utf8')); return meta?.kind === 'image' && typeof meta.engine === 'string' && !/^(imported|upload)/i.test(meta.engine); } catch { return false; }
+}
+
+const MAX_UPLOAD = 25 * 1024 * 1024;
+
+/**
+ * Edit an existing picture on the local engine: img2img (re-paint), inpaint (mask) or outpaint (extend the canvas).
+ * Same safety gate as text-to-image. Mature mode only ever applies to pictures S.A.M.M.I. generated itself —
+ * an uploaded or outside photo may show a real person, so it is always edited under the safe rules.
+ */
+export async function editImage(a: EditArgs, env: MediaEnv): Promise<{ item: MediaItem; quality: QualityReport }> {
   const m = loadSettings().media;
-  const verdict = checkPrompt(a.prompt, { mature: m.mature });
-  if (!verdict.ok) throw new MediaRefusal(refusalLine(env.lang, verdict.reason, !m.mature), verdict.reason!);
-  const full = resolveMediaFile(file) ?? (fs.existsSync(file) ? file : null);
-  if (!full) throw new Error(`I can't find "${file}" in the media folder.`);
-  const buf = fs.readFileSync(full);
+  const own = !a.data && isOwnGeneration(a.file);
+  const matureOk = m.mature && own;
+  const verdict = checkPrompt(a.prompt, { mature: matureOk });
+  if (!verdict.ok) throw new MediaRefusal(refusalLine(env.lang, verdict.reason, !matureOk), verdict.reason!);
+  if (!['img2img', 'inpaint', 'outpaint'].includes(a.mode)) throw new Error('unknown edit mode ' + a.mode);
+  let buf: Buffer; let ext = 'png'; let name = 'upload';
+  if (a.data) {
+    if (a.data.length > MAX_UPLOAD) throw new Error('That picture is larger than 25 MB.');
+    buf = a.data;
+  } else {
+    const full = a.file ? resolveMediaFile(a.file) ?? (fs.existsSync(a.file) ? a.file : null) : null;
+    if (!full) throw new Error(`I can't find "${a.file ?? ''}" in the media folder.`);
+    buf = fs.readFileSync(full); ext = path.extname(full).slice(1).toLowerCase() || 'png'; name = path.basename(full);
+  }
   const dims = imageDims(buf);
   if (!dims) throw new Error('That file is not a PNG, JPEG, WebP or GIF image.');
+  if (a.data) ext = buf.readUInt32BE(0) === 0x89504e47 ? 'png' : buf[0] === 0xff && buf[1] === 0xd8 ? 'jpg' : buf.toString('ascii', 8, 12) === 'WEBP' ? 'webp' : 'png';
+  if (a.mode === 'inpaint') {
+    if (!a.mask || !imageDims(a.mask)) throw new Error('Paint over the area to change first (the inpaint mask is empty).');
+  }
+  const pad = cleanPad(a.pad);
+  if (a.mode === 'outpaint' && !(pad.left + pad.top + pad.right + pad.bottom)) throw new Error('Choose how far to extend the picture (left / top / right / bottom).');
+  // the local engine only — edits never go to a cloud service
   const st = await localStatus();
-  if (!st.comfyui) {
-    if (!(st.installed && m.autoStartLocal)) throw new Error('Image-to-image needs the local engine (ComfyUI) — install it in Settings → Media Studio.');
+  if (!st.comfyui && !st.a1111) {
+    if (!(st.installed && m.autoStartLocal)) throw new Error('Editing pictures needs the local image engine (ComfyUI or Forge) — install it in Settings → Media Studio.');
     if (!(await imageEngine.ensureRunning(env.note, 240_000, env.signal))) throw new Error('the local image engine did not start (see logs/image-engine.log)');
   }
-  const url = (await comfyAvailable(m.comfyUrl)) ? m.comfyUrl : imageEngine.active?.url ?? m.comfyUrl;
-  const quality: Quality = a.quality ?? 'standard';
-  const target = targetSize(quality === 'draft' ? 'standard' : quality, dims.width / dims.height);
-  const strength = Math.max(0.1, Math.min(0.9, a.strength ?? 0.45));
   const eng = imageEngine.active ?? imageEngine.best();
+  const comfyUrl = (await comfyAvailable(m.comfyUrl)) ? m.comfyUrl : eng?.kind === 'comfyui' && (await comfyAvailable(eng.url)) ? eng.url : null;
+  const webuiUrl = comfyUrl ? null : (await a1111Available(m.a1111Url)) ? m.a1111Url : eng && eng.kind !== 'comfyui' && (await a1111Available(eng.url)) ? eng.url : null;
+  if (!comfyUrl && !webuiUrl) throw new Error('the local image engine is not answering');
+  const label = eng?.kind === 'forge' ? 'Forge' : 'Automatic1111';
+  const outW = dims.width + (a.mode === 'outpaint' ? pad.left + pad.right : 0), outH = dims.height + (a.mode === 'outpaint' ? pad.top + pad.bottom : 0);
+  const quality: Quality = a.quality ?? 'standard';
+  const target = targetSize(quality === 'draft' ? 'standard' : quality, outW / outH);
+  const strength = a.mode === 'outpaint' ? 1 : Math.max(0.1, Math.min(1, a.strength ?? (a.mode === 'inpaint' ? 0.85 : 0.45)));
   const cal = eng?.manifest;
-  const req: ImageRequest = { prompt: composePrompt(a.prompt + (verdict.mature ? `, ${ADULT_GUARD}` : ''), m.style), negative: [m.negativePrompt, verdict.mature || m.mature ? MATURE_NEGATIVE : SAFE_NEGATIVE].filter(Boolean).join(', '), aspect: `${dims.width}:${dims.height}`, width: target.width, height: target.height, steps: cal?.steps ?? m.steps, seed: randSeed(), target };
+  const { prof, tune, steps, user } = localTune(a, cal);
+  const negative = [a.negative_prompt ?? m.negativePrompt, verdict.mature || matureOk ? MATURE_NEGATIVE : SAFE_NEGATIVE].filter(Boolean).join(', ');
+  const req: ImageRequest = { prompt: composePrompt(a.prompt + (verdict.mature ? `, ${ADULT_GUARD}` : ''), m.style), negative, aspect: `${outW}:${outH}`, width: target.width, height: target.height, steps, seed: a.seed ?? randSeed(), target };
   await env.freeGpu?.();
-  env.note(`🎨 Re-painting ${path.basename(full)} at strength ${strength.toFixed(2)} → ${target.width}×${target.height}…`);
+  const what = a.mode === 'img2img' ? `Re-painting ${name} at strength ${strength.toFixed(2)}` : a.mode === 'inpaint' ? `Inpainting the masked area of ${name}` : `Extending ${name} by ${pad.left}/${pad.top}/${pad.right}/${pad.bottom} px (L/T/R/B)`;
+  env.note(`🎨 ${what} → ${target.width}×${target.height} on ${comfyUrl ? 'ComfyUI' : label}…`);
+  const src = { buf, ext };
   try {
-    const res = await comfyImg2Img(url, { buf, ext: path.extname(full).slice(1).toLowerCase() || 'png' }, req, strength, { checkpoint: m.comfyCheckpoint || cal?.checkpoint || undefined, tune: cal ? { cfg: cal.cfg, sampler: cal.sampler, scheduler: cal.scheduler } : undefined, baseOverride: cal?.width, signal: env.signal });
+    let res: MediaResult;
+    if (comfyUrl) {
+      const o = { checkpoint: m.comfyCheckpoint || cal?.checkpoint || undefined, tune, baseOverride: prof.baseOverride, signal: env.signal };
+      res = a.mode === 'img2img' ? await comfyImg2Img(comfyUrl, src, req, strength, o) : await comfyMasked(comfyUrl, a.mode, src, req, strength, { ...o, mask: a.mask, pad });
+    } else if (a.mode === 'outpaint') {
+      const p = await padForOutpaint(src, pad, 16, env.signal);
+      res = await a1111Img2Img(webuiUrl!, { buf: p.image, ext: 'png' }, req, 1, { signal: env.signal, tune, baseOverride: prof.baseOverride, label, mask: p.mask, fill: 2, maskBlur: 12, kind: 'outpaint' });
+    } else {
+      res = await a1111Img2Img(webuiUrl!, src, req, strength, { signal: env.signal, tune, baseOverride: prof.baseOverride, label, mask: a.mode === 'inpaint' ? a.mask : undefined });
+    }
     const { res: out, report } = await fitToTarget(res, target, quality, env, 'local');
-    return { item: saveMedia('image', out, a.prompt + ' (restyled)'), quality: report };
+    const params: MediaParams = { mode: a.mode, negative: a.negative_prompt, ...user, seed: req.seed, strength: a.mode === 'outpaint' ? undefined : strength, quality, profile: profileOf(a), source: a.data ? 'upload' : name, ...(a.mode === 'outpaint' ? { pad } : {}) };
+    const suffix = a.mode === 'img2img' ? ' (restyled)' : a.mode === 'inpaint' ? ' (inpainted)' : ' (outpainted)';
+    return { item: saveMedia('image', out, a.prompt + suffix, params), quality: report };
   } finally { imageEngine.touch(); }
+}
+
+/** Image-to-image: re-paint an existing picture with a prompt on the local engine (strength 0.2 = touch-up … 0.8 = reimagine). */
+export async function restyleImage(file: string, a: { prompt: string; strength?: number; quality?: Quality }, env: MediaEnv): Promise<{ item: MediaItem; quality: QualityReport }> {
+  return editImage({ mode: 'img2img', file, prompt: a.prompt, strength: a.strength, quality: a.quality }, env);
 }

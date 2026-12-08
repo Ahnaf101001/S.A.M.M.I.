@@ -25,6 +25,9 @@
         <span id="chip-provider" class="chip"><i class="dot"></i><span>Ollama</span></span>
         <span id="chip-stt" class="chip"><i class="dot"></i><span>Voice</span></span>
         <span id="chip-fps" class="chip chip-dim">— fps</span>
+        <button id="btn-studio" class="icon-btn" title="Studio: advanced image controls, inpaint / outpaint, history (Ctrl+Shift+M)">
+          <svg viewBox="0 0 24 24" class="h-[18px] w-[18px]"><path fill="currentColor" d="M7 14c-1.66 0-3 1.34-3 3 0 1.31-1.16 2-2 2 .92 1.22 2.49 2 4 2 2.21 0 4-1.79 4-4 0-1.66-1.34-3-3-3m13.71-9.37-1.34-1.34a.996.996 0 0 0-1.41 0L9 12.25 11.75 15l8.96-8.96a.996.996 0 0 0 0-1.41"/></svg>
+        </button>
         <button id="btn-settings" class="icon-btn" title="Settings (Ctrl+,)">
           <svg viewBox="0 0 24 24" class="h-[18px] w-[18px]"><path fill="currentColor" d="M12 15.5A3.5 3.5 0 1 1 12 8.5a3.5 3.5 0 0 1 0 7m7.43-2.53c.04-.32.07-.64.07-.97s-.03-.66-.07-1l2.11-1.63c.19-.15.24-.42.12-.64l-2-3.46c-.12-.22-.39-.31-.61-.22l-2.49 1c-.52-.39-1.06-.73-1.69-.98l-.37-2.65A.506.506 0 0 0 14 2h-4c-.25 0-.46.18-.5.42l-.37 2.65c-.63.25-1.17.59-1.69.98l-2.49-1c-.22-.09-.49 0-.61.22l-2 3.46c-.13.22-.07.49.12.64L4.57 11c-.04.34-.07.67-.07 1s.03.65.07.97l-2.11 1.66c-.19.15-.25.42-.12.64l2 3.46c.12.22.39.3.61.22l2.49-1.01c.52.4 1.06.74 1.69.99l.37 2.65c.04.24.25.42.5.42h4c.25 0 .46-.18.5-.42l.37-2.65c.63-.26 1.17-.59 1.69-.99l2.49 1.01c.22.08.49 0 .61-.22l2-3.46c.12-.22.07-.49-.12-.64z"/></svg>
         </button>
@@ -119,7 +122,7 @@
           <option value="en">English</option>
           <option value="bn">বাংলা</option>
         </select>
-        <button id="btn-stop" class="stop-btn" title="Stop current action / speech (Esc)">
+        <button id="btn-stop" class="stop-btn" title="Stop current action / speech (Esc) · Emergency stop for all automation: Ctrl+Alt+Shift+X">
           <svg viewBox="0 0 24 24" class="h-4 w-4"><path fill="currentColor" d="M6 6h12v12H6z"/></svg> Stop
         </button>
       </div>
@@ -162,7 +165,7 @@
           <div class="field"><span>Models</span><button id="btn-refresh-models" class="ghost-btn">↻ Re-detect installed models</button></div>
           <label class="field"><span>Gemini API key <em id="key-gemini-status"></em></span><div class="flex gap-2"><input id="key-gemini" type="password" class="text-in" placeholder="AIza…" /><button data-key="gemini" class="ghost-btn save-key">Save</button></div></label>
           <label class="field"><span>OpenAI API key <em id="key-openai-status"></em></span><div class="flex gap-2"><input id="key-openai" type="password" class="text-in" placeholder="sk-…" /><button data-key="openai" class="ghost-btn save-key">Save</button></div></label>
-          <div class="field col-span-2"><span>Safety</span><div class="text-[12px] leading-snug text-slate-400">Tier-2 actions (delete, kill, settings, mutating shell, sending) always require your approval — on the HUD, by voice, or from the phone app. This cannot be disabled.</div></div>
+          <div class="field col-span-2"><span>Safety</span><div class="text-[12px] leading-snug text-slate-400">Tier-2 actions (delete, kill, settings, mutating shell, sending) always require your approval — on the HUD, by voice, or from the phone app. This cannot be disabled.<br><b class="text-rose-300">Emergency stop</b> <span id="estop-key" class="font-mono text-amber-200">Ctrl+Alt+Shift+X</span> works system-wide: it cancels the agent, denies pending approvals, kills running automation commands and image jobs, and blocks new commands for 5 seconds. Also in the tray menu.</div></div>
         </div>
 
         <!-- Performance & thermals -->
@@ -192,6 +195,7 @@
           </label>
           <div class="field col-span-2"><span>Local image engine <em id="engine-status"></em></span>
             <div class="flex flex-wrap items-center gap-2">
+              <select id="set-install-engine" class="select" title="Which engine the button installs"><option value="comfyui">ComfyUI (recommended)</option><option value="forge">Forge (NVIDIA)</option></select>
               <button id="btn-install-engine" class="primary-btn">⚡ Install &amp; Calibrate Local Image Engine</button>
               <button id="btn-calibrate" class="ghost-btn">Detect GPU</button>
               <input id="set-enginedir" class="text-in flex-1 min-w-[220px]" placeholder="Install folder" title="Where ComfyUI is installed (about 6–9 GB)" />
@@ -201,11 +205,13 @@
           <label class="field"><span>Auto-start local engine</span><button id="tg-autostart" class="toggle"><i></i><span>On</span></button></label>
           <label class="field"><span>Free online engine (no key)</span><button id="tg-freeonline" class="toggle"><i></i><span>On</span></button></label>
           <label class="field"><span>Image quality <em class="text-emerald-300/80 normal-case">same in every mode</em></span><select id="set-quality" class="select w-full"><option value="draft">Draft — fastest, native size</option><option value="standard">Standard — 1024 px</option><option value="high">High — 2048 px long side</option><option value="ultra">Ultra — 4K (3840 px)</option></select></label>
-          <label class="field"><span>Default aspect ratio</span><select id="set-aspect" class="select w-full"><option value="1:1">1:1 square</option><option value="16:9">16:9 landscape</option><option value="9:16">9:16 portrait / phone</option><option value="4:5">4:5 portrait</option><option value="2:3">2:3 portrait</option><option value="3:2">3:2 photo</option><option value="21:9">21:9 cinematic</option></select></label>
+          <label class="field"><span>Default aspect ratio</span><select id="set-aspect" class="select w-full"><option value="1:1">1:1 square</option><option value="16:9">16:9 landscape</option><option value="9:16">9:16 portrait / phone</option><option value="3:4">3:4 portrait</option><option value="4:3">4:3 classic</option><option value="4:5">4:5 portrait</option><option value="5:4">5:4</option><option value="2:3">2:3 portrait</option><option value="3:2">3:2 photo</option><option value="21:9">21:9 cinematic</option></select></label>
+          <label class="field"><span>Generation profile <em id="profile-note" class="text-slate-400 normal-case"></em></span><select id="set-profile" class="select w-full"><option value="auto">Auto — as calibrated for this GPU</option><option value="lowvram">Low-VRAM — smallest memory use, no hires pass</option><option value="balanced">Balanced — calibrated size, light hires pass</option><option value="quality">Quality — full hires pass, more steps (slow)</option></select></label>
+          <div class="field"><span>Advanced controls</span><button id="btn-open-studio" class="ghost-btn">🎨 Open Studio — sampler, steps, CFG, inpaint, outpaint, history</button></div>
           <div class="field col-span-2"><span>Mature mode <em id="mature-note" class="text-slate-400 normal-case">adults only · local engine only</em></span>
             <div class="flex flex-wrap items-center gap-3"><button id="tg-mature" class="toggle"><i></i><span>Off</span></button>
             <p class="flex-1 text-[11px] leading-snug text-slate-400">Allows adult fashion, swimwear, lingerie and boudoir-style art of fictional adults on your <b>local</b> engine. Never nudity or explicit content, never anyone who could be under 18, never real people. Cloud and free online engines keep their own safe filters.</p></div></div>
-          <label class="field"><span>Local image engine</span><select id="set-localimage" class="select w-full"><option value="auto">Auto (ComfyUI, then Automatic1111)</option><option value="comfyui">ComfyUI</option><option value="a1111">Automatic1111 / Forge</option></select></label>
+          <label class="field"><span>Local image engine</span><select id="set-localimage" class="select w-full"><option value="auto">Auto (ComfyUI, then Automatic1111)</option><option value="comfyui">ComfyUI</option><option value="a1111">Forge / Automatic1111</option></select></label>
           <label class="field"><span>ComfyUI URL</span><input id="set-comfyurl" class="text-in" placeholder="http://127.0.0.1:8188" /></label>
           <label class="field"><span>Automatic1111 URL (start with --api)</span><input id="set-a1111url" class="text-in" placeholder="http://127.0.0.1:7860" /></label>
           <label class="field"><span>Default video length (s)</span><input id="set-videosec" type="number" min="2" max="20" class="text-in" /></label>
@@ -262,7 +268,76 @@
           <div class="field col-span-2"><span>Address(es) for the phone</span><div id="remote-addrs" class="font-mono text-[12px] text-cyan-200"></div></div>
           <div class="field"><span>Access key</span><div class="flex items-center gap-2"><code id="remote-key" class="rounded bg-black/40 px-2 py-1 font-mono text-[13px] tracking-wider text-amber-200 select-text"></code><button id="btn-remote-key" class="ghost-btn">New key</button></div></div>
           <label class="field"><span>Allow approvals from phone</span><button id="tg-remote-approve" class="toggle"><i></i><span>Allowed</span></button></label>
+          <div class="field col-span-2"><span>Encryption <em id="tls-status" class="normal-case"></em></span>
+            <div class="flex flex-wrap items-center gap-3"><button id="tg-remote-tls" class="toggle"><i></i><span>On</span></button>
+            <p class="flex-1 text-[11px] leading-snug text-slate-400">The phone talks to this PC over HTTPS with a certificate made on this PC. The app pins its fingerprint from the QR code, so nobody else on the Wi-Fi can read or fake the connection. Compare the fingerprint the app shows with the one here.</p></div></div>
+          <label class="field"><span>Allow old unencrypted apps</span><button id="tg-remote-plain" class="toggle"><i></i><span>Off</span></button></label>
+          <div class="field"><span>Why off</span><div class="text-[11px] leading-snug text-slate-400">App 1.3.1 and earlier can only use plain HTTP. Update the app instead of turning this on.</div></div>
+          <div class="field col-span-2"><span>Paired phones <em id="dev-count" class="text-slate-400 normal-case"></em></span>
+            <ul id="remote-devices" class="space-y-1 rounded-lg border border-cyan-400/10 bg-slate-950/50 p-2 text-[12px] text-slate-300"></ul>
+            <div class="mt-1 flex gap-2"><button id="btn-revoke-all" class="ghost-btn text-rose-300">Revoke all phones</button><span class="text-[11px] leading-snug text-slate-500">Revoking ends that phone's key at once. A phone set up by typing the access key also needs <b>New key</b>.</span></div></div>
           <div class="field col-span-2"><span>Away from home</span><div class="text-[12px] leading-snug text-slate-400">Use a private tunnel such as Tailscale or Cloudflare Tunnel to this port and enter that URL in the app. Without the PC, the app still works standalone with your own Gemini/OpenAI key.</div></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ===== Studio: advanced image controls ===== -->
+    <div id="studio" class="modal hidden">
+      <div id="studio-card" class="modal-card w-[min(1220px,96%)]">
+        <div class="mb-3 flex items-center gap-3">
+          <div class="font-display text-[13px] font-semibold tracking-[0.3em] text-cyan-200">STUDIO</div>
+          <nav class="ml-4 flex gap-1 text-[11px]" id="studio-modes">
+            <button data-mode="txt2img" class="tab active">Text → Image</button>
+            <button data-mode="img2img" class="tab">Image → Image</button>
+            <button data-mode="inpaint" class="tab">Inpaint</button>
+            <button data-mode="outpaint" class="tab">Outpaint</button>
+          </nav>
+          <span id="st-engine" class="ml-auto truncate text-[11px] text-slate-500"></span>
+          <button id="btn-studio-close" class="icon-btn" title="Close (Esc)">✕</button>
+        </div>
+        <div class="grid grid-cols-[minmax(300px,0.95fr)_minmax(380px,1.3fr)_210px] gap-4 text-[13px]">
+          <div class="space-y-3">
+            <label class="field"><span>Prompt</span><textarea id="st-prompt" rows="3" class="text-in w-full resize-none" placeholder="Describe the picture — or, for edits, what the painted / new area should show"></textarea></label>
+            <label class="field"><span>Negative prompt <em class="text-slate-500 normal-case">things to avoid</em></span><textarea id="st-negative" rows="2" class="text-in w-full resize-none"></textarea></label>
+            <div class="grid grid-cols-2 gap-x-3 gap-y-2">
+              <label class="field"><span>Sampler</span><select id="st-sampler" class="select w-full"><option value="">Calibrated default</option><option value="euler">Euler</option><option value="euler_ancestral">Euler a</option><option value="dpmpp_2m">DPM++ 2M</option><option value="dpmpp_2m_sde">DPM++ 2M SDE</option><option value="dpmpp_sde">DPM++ SDE</option><option value="dpmpp_3m_sde">DPM++ 3M SDE</option><option value="uni_pc">UniPC</option><option value="ddim">DDIM</option><option value="heun">Heun</option><option value="lcm">LCM</option></select></label>
+              <label class="field"><span>Scheduler</span><select id="st-scheduler" class="select w-full"><option value="">Calibrated default</option><option value="normal">Normal / Automatic</option><option value="karras">Karras</option><option value="exponential">Exponential</option><option value="sgm_uniform">SGM Uniform</option><option value="simple">Simple</option></select></label>
+              <label class="field"><span>Steps <em id="st-steps-hint" class="text-slate-500 normal-case"></em></span><input id="st-steps" type="number" min="1" max="80" class="text-in" placeholder="auto" /></label>
+              <label class="field"><span>CFG scale</span><input id="st-cfg" type="number" min="1" max="20" step="0.5" class="text-in" placeholder="auto" /></label>
+              <label class="field"><span>Seed</span><div class="flex gap-1"><input id="st-seed" type="number" min="0" class="text-in w-full" placeholder="random" /><button id="st-seed-rand" class="ghost-btn" title="Random seed">🎲</button></div></label>
+              <label class="field"><span>Profile</span><select id="st-profile" class="select w-full"><option value="">Settings default</option><option value="auto">Auto</option><option value="lowvram">Low-VRAM</option><option value="balanced">Balanced</option><option value="quality">Quality</option></select></label>
+              <label class="field st-t2i"><span>Aspect ratio</span><select id="st-aspect" class="select w-full"><option value="1:1">1:1</option><option value="3:4">3:4 portrait</option><option value="4:3">4:3 classic</option><option value="2:3">2:3</option><option value="3:2">3:2</option><option value="4:5">4:5</option><option value="5:4">5:4</option><option value="9:16">9:16</option><option value="16:9">16:9</option><option value="21:9">21:9</option></select></label>
+              <label class="field"><span>Quality</span><select id="st-quality" class="select w-full"><option value="draft">Draft</option><option value="standard">Standard 1024</option><option value="high">High 2048</option><option value="ultra">Ultra 4K</option></select></label>
+              <label class="field st-t2i col-span-2"><span>Engine</span><select id="st-engine-pref" class="select w-full"><option value="">Settings default</option><option value="local">Local only (ComfyUI / Forge)</option><option value="cloud">Cloud</option><option value="auto">Auto</option></select></label>
+            </div>
+            <div class="st-edit hidden space-y-2">
+              <label class="field st-strength"><span>Strength <em id="st-strength-val" class="font-mono"></em> <em class="text-slate-500 normal-case">low = keep, high = reimagine</em></span><input id="st-strength" type="range" min="0.1" max="1" step="0.05" value="0.45" class="range" /></label>
+              <div class="st-inpaint hidden flex items-center gap-2"><span class="text-[12px] text-slate-400">Brush</span><input id="st-brush" type="range" min="4" max="120" value="36" class="range flex-1" /><button id="st-erase" class="ghost-btn" title="Toggle eraser">Eraser</button><button id="st-clear" class="ghost-btn">Clear mask</button></div>
+              <div class="st-outpaint hidden grid grid-cols-4 gap-2">
+                <label class="field"><span>Left</span><input id="st-pad-left" type="number" min="0" max="1024" step="64" value="0" class="text-in" /></label>
+                <label class="field"><span>Top</span><input id="st-pad-top" type="number" min="0" max="1024" step="64" value="0" class="text-in" /></label>
+                <label class="field"><span>Right</span><input id="st-pad-right" type="number" min="0" max="1024" step="64" value="256" class="text-in" /></label>
+                <label class="field"><span>Bottom</span><input id="st-pad-bottom" type="number" min="0" max="1024" step="64" value="0" class="text-in" /></label>
+              </div>
+            </div>
+            <div class="flex items-center gap-2"><button id="st-go" class="approve-btn">Generate</button><button id="st-cancel" class="deny-btn hidden">Cancel</button><span id="st-local-note" class="text-[11px] leading-snug text-slate-500"></span></div>
+            <div id="st-status" class="min-h-[18px] text-[12px] leading-snug text-cyan-200/80"></div>
+          </div>
+          <div id="st-stage" class="relative grid min-h-[420px] place-items-center overflow-hidden rounded-xl border border-cyan-400/15 bg-black/40 p-3">
+            <div id="st-empty" class="max-w-[320px] text-center text-[12px] leading-relaxed text-slate-500"></div>
+            <div id="st-ref-wrap" class="relative hidden">
+              <div id="st-pad-frame" class="pointer-events-none absolute hidden rounded border border-dashed border-amber-300/70 bg-amber-300/5"></div>
+              <img id="st-ref-img" alt="Reference picture" class="block select-none" draggable="false" />
+              <canvas id="st-mask" class="absolute left-0 top-0 hidden cursor-crosshair"></canvas>
+            </div>
+            <img id="st-result" alt="Result" class="hidden max-h-[520px] max-w-full rounded-lg" />
+            <div id="st-result-bar" class="absolute bottom-2 left-2 right-2 hidden items-center gap-2 rounded-lg bg-black/70 px-3 py-1.5 text-[11px]"><span id="st-result-info" class="truncate text-slate-400"></span><button id="st-use-ref" class="ghost-btn ml-auto">Use as reference</button><button id="st-open" class="ghost-btn">Open</button><button id="st-reveal" class="ghost-btn">Show in folder</button></div>
+            <input id="st-file" type="file" accept="image/png,image/jpeg,image/webp" class="hidden" />
+          </div>
+          <div class="flex min-h-0 flex-col">
+            <div class="panel-head"><span>History</span><button id="st-hist-refresh" class="text-[10px] tracking-widest text-slate-500 hover:text-cyan-300">REFRESH</button></div>
+            <div id="st-history" class="grid max-h-[540px] grid-cols-2 gap-2 overflow-y-auto pr-1"></div>
+          </div>
         </div>
       </div>
     </div>

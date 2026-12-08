@@ -87,8 +87,9 @@
   <section id="tab-settings" class="tab">
     <div class="panel">
       <div class="panel-head"><span>Connect to your PC</span><span id="pc-status" class="dim"></span></div>
-      <label>PC address <input id="s-url" placeholder="http://192.168.1.20:47825" inputmode="url" /></label>
+      <label>PC address <input id="s-url" placeholder="192.168.1.20 (the app finds the encrypted port)" inputmode="url" /></label>
       <label>Access key <input id="s-key" placeholder="from PC: Settings → Phone App" /></label>
+      <p id="s-sec" style="font-size:12px;color:#94a3b8;margin:2px 0 6px"></p>
       <div class="row"><button id="s-test" class="btn ok wide">Save &amp; test connection</button></div>
       <label>…or pair with the PIN <input id="s-pin" inputmode="numeric" maxlength="6" placeholder="6-digit PIN from PC Settings → Phone App" /></label>
       <div class="row"><button id="s-pair" class="btn ok wide">Pair with PIN</button></div>
@@ -118,7 +119,7 @@
       <div class="row"><button id="s-voicetest" class="btn ok wide">▶ Test Sammy's Voice</button></div>
       <p class="hint">The PC voice uses whatever engine the PC is set to (Kokoro offline, Microsoft neural, OpenAI or ElevenLabs). Pitch &amp; rate here tune the phone voice; the PC voice is tuned in the PC's Settings → Voice &amp; You.</p>
     </div>
-    <p class="hint center">S.A.M.M.I. Mobile &amp; PC Remote · v1.3.1</p>
+    <p class="hint center">S.A.M.M.I. Mobile &amp; PC Remote · v1.3.2</p>
   </section>
 
   <div id="screen-view" class="screenview hidden">

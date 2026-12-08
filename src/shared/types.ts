@@ -39,6 +39,10 @@ export interface MediaItem {
   prompt: string;
   engine: string;      // e.g. "ComfyUI · sdxl.safetensors", "OpenAI gpt-image-1", "FFmpeg storyboard"
   width?: number; height?: number; seconds?: number;
+  /** ISO time it was made (from the sidecar) */
+  created?: string;
+  /** Studio settings it was made with (generation history) */
+  params?: { mode?: string; negative?: string; sampler?: string; scheduler?: string; steps?: number; cfg?: number; seed?: number; strength?: number; aspect?: string; quality?: string; profile?: string; source?: string; pad?: { left: number; top: number; right: number; bottom: number } };
 }
 
 export type NetworkMode = 'offline' | 'online' | 'hybrid';
@@ -96,10 +100,18 @@ export interface PublicSettings {
     localStatus: { comfyui: boolean; a1111: boolean; ffmpeg: boolean; installed?: boolean; engineKind?: string | null; engineDir?: string | null; autoStart?: boolean };
     autoStartLocal: boolean; freeOnline: boolean; localEngineDir: string; defaultEngineDir: string;
     quality: 'draft' | 'standard' | 'high' | 'ultra'; aspect: string; mature: boolean; matureConfirmedAt: string;
+    profile: 'auto' | 'lowvram' | 'balanced' | 'quality'; installEngine: 'comfyui' | 'forge'; steps: number;
     calibration?: { gpu: string; vramMB: number; ramGB: number; profile: string; checkpoint: string; width: number; height: number; steps: number; flags: string[] } | null;
     installing?: boolean;
   };
-  remote: { enabled: boolean; port: number; key: string; allowApprovals: boolean; addresses: string[]; pin?: string; pinExpiresAt?: number; qr?: string };
+  remote: {
+    enabled: boolean; port: number; key: string; allowApprovals: boolean; addresses: string[]; pin?: string; pinExpiresAt?: number; qr?: string;
+    /** encryption wanted · actually running · HTTPS port · short certificate fingerprint · why TLS could not start */
+    tls: boolean; allowPlain: boolean; encrypted: boolean; tlsPort: number; fingerprint: string; tlsError: string;
+    devices: { id: string; name: string; createdAt: string; ip: string; lastSeen?: number }[];
+  };
+  /** the global emergency-stop hotkey that was registered ('' = none available) */
+  estopHotkey: string;
   userName: string;
   addressAs: string;
   location: string;
@@ -110,7 +122,7 @@ export interface PublicSettings {
 }
 
 export interface HudEvent {
-  type: 'state' | 'log' | 'log-update' | 'telemetry' | 'approval' | 'approval-clear' | 'speak' | 'speak-audio' | 'stop-speaking' | 'settings' | 'toast' | 'demo' | 'camera-request' | 'listen' | 'visibility' | 'media';
+  type: 'state' | 'log' | 'log-update' | 'telemetry' | 'approval' | 'approval-clear' | 'speak' | 'speak-audio' | 'stop-speaking' | 'settings' | 'toast' | 'demo' | 'camera-request' | 'listen' | 'visibility' | 'media' | 'studio';
   payload: unknown;
 }
 
@@ -134,7 +146,12 @@ export interface SammiBridge {
   previewVoice(lang?: 'en' | 'bn'): Promise<{ engine: string }>;
   installKokoro(): Promise<{ ok: boolean; message: string }>;
   refreshModels(): Promise<PublicSettings>;
-  installImageEngine(dir?: string): Promise<{ ok: boolean; message: string }>;
+  installImageEngine(dir?: string, engine?: 'comfyui' | 'forge', acceptUnverified?: boolean): Promise<{ ok: boolean; message: string }>;
+  revokeDevice(id: string): Promise<{ ok: boolean; removed: number; settings: PublicSettings }>;
+  emergencyStop(): Promise<boolean>;
+  studioGenerate(req: StudioRequest): Promise<{ ok: boolean; item?: MediaItem; message: string; refused?: boolean }>;
+  studioCancel(): Promise<boolean>;
+  studioHistory(): Promise<MediaItem[]>;
   calibrateImageEngine(): Promise<PublicSettings>;
   newPairingPin(): Promise<PublicSettings>;
   memoryAction(action: 'list' | 'open' | 'export' | 'forget-all'): Promise<{ ok: boolean; message?: string; facts?: { text: string; note: string }[] }>;
@@ -142,4 +159,12 @@ export interface SammiBridge {
   shutdown(): void;
   speakingDone(): void;
   rendererReady(): void;
+}
+
+/** One job from the Studio panel. Images travel as data URLs (reference picture, inpaint mask). */
+export interface StudioRequest {
+  mode: 'txt2img' | 'img2img' | 'inpaint' | 'outpaint';
+  prompt: string; negative?: string; sampler?: string; scheduler?: string; steps?: number | ''; cfg?: number | ''; seed?: number | '';
+  aspect?: string; quality?: string; profile?: string; engine?: 'auto' | 'local' | 'cloud';
+  file?: string; data?: string; mask?: string; strength?: number; pad?: { left: number; top: number; right: number; bottom: number };
 }

@@ -1,6 +1,7 @@
 import type { SammiBridge, HudEvent, CoreState, LogEntry, Telemetry, ApprovalRequest, PublicSettings } from '../shared/types';
 import { NeuralCore, STATE_STYLE } from './core';
 import { Mic, Speaker } from './audio';
+import { initStudio } from './studio';
 
 declare global { interface Window { sammi: SammiBridge } }
 
@@ -75,9 +76,10 @@ window.addEventListener('mouseup', () => { if (clickPtt) { clickPtt = false; ptt
 
 // Space = push-to-talk when not typing
 window.addEventListener('keydown', (e) => {
-  const typing = document.activeElement instanceof HTMLInputElement || document.activeElement instanceof HTMLSelectElement;
+  const typing = document.activeElement instanceof HTMLInputElement || document.activeElement instanceof HTMLSelectElement || document.activeElement instanceof HTMLTextAreaElement;
   if (e.code === 'Space' && !typing && !e.repeat) { e.preventDefault(); pttDown(); }
   if (e.key === 'Escape') {
+    if (studio.isOpen()) { studio.close(); return; }
     if (!$('settings').classList.contains('hidden')) { $('settings').classList.add('hidden'); return; }
     if (currentApproval) { bridge.resolveApproval(currentApproval.id, false); return; }
     speaker.stop(); bridge.cancel();
@@ -87,6 +89,7 @@ window.addEventListener('keydown', (e) => {
     if (e.key === 'n' || e.key === 'N') bridge.resolveApproval(currentApproval.id, false);
   }
   if (e.key === ',' && e.ctrlKey) openSettings();
+  if ((e.key === 'M' || e.key === 'm') && e.ctrlKey && e.shiftKey) { e.preventDefault(); $('settings').classList.add('hidden'); studio.open(); }
 });
 window.addEventListener('keyup', (e) => { if (e.code === 'Space' && mic.pttHeld) { e.preventDefault(); pttUp(); } });
 
@@ -376,6 +379,10 @@ function syncSettings() {
   const tf = $('tg-freeonline'); tf.classList.toggle('on', s.media.freeOnline); tf.querySelector('span')!.textContent = s.media.freeOnline ? 'On' : 'Off';
   $<HTMLSelectElement>('set-quality').value = s.media.quality ?? 'standard';
   $<HTMLSelectElement>('set-aspect').value = s.media.aspect ?? '1:1';
+  $<HTMLSelectElement>('set-profile').value = s.media.profile ?? 'auto';
+  $('profile-note').textContent = ({ auto: cal ? `${cal.profile} for this GPU` : 'as calibrated', lowvram: 'smallest VRAM use', balanced: 'calibrated size', quality: 'may run out of memory on 4 GB' } as Record<string, string>)[s.media.profile ?? 'auto'] ?? '';
+  $<HTMLSelectElement>('set-install-engine').value = s.media.installEngine ?? 'comfyui';
+  $('estop-key').textContent = s.estopHotkey ? s.estopHotkey.replace(/Control/g, 'Ctrl') : 'unavailable (taken by another app) — use the tray menu';
   const tm = $('tg-mature'); tm.classList.toggle('on', !!s.media.mature); tm.querySelector('span')!.textContent = s.media.mature ? 'On' : 'Off';
   $('mature-note').textContent = s.media.mature ? `on since ${s.media.matureConfirmedAt ? new Date(s.media.matureConfirmedAt).toLocaleDateString() : 'now'} · local engine only` : 'adults only · local engine only';
   val('set-name', s.userName); val('set-address', s.addressAs); val('set-location', s.location);
@@ -395,6 +402,17 @@ function syncSettings() {
   $('pair-card').classList.toggle('hidden', !s.remote.enabled || !s.remote.qr);
   if (s.remote.qr) $<HTMLImageElement>('remote-qr').src = s.remote.qr;
   $('remote-pin').textContent = s.remote.pin ?? '------';
+  const tl = $('tg-remote-tls'); tl.classList.toggle('on', s.remote.tls); tl.querySelector('span')!.textContent = s.remote.tls ? 'On' : 'Off';
+  const tp = $('tg-remote-plain'); tp.classList.toggle('on', s.remote.allowPlain); tp.querySelector('span')!.textContent = s.remote.allowPlain ? 'Allowed' : 'Off';
+  $('tls-status').innerHTML = !s.remote.enabled ? '<span class="text-slate-500">phone access is off</span>'
+    : s.remote.encrypted ? `<span class="text-emerald-300">● encrypted · HTTPS port ${s.remote.tlsPort} · certificate ${esc(s.remote.fingerprint)}</span>`
+    : s.remote.tls && s.remote.tlsError ? `<span class="text-rose-300">○ unavailable: ${esc(s.remote.tlsError.slice(0, 90))}</span>` : '<span class="text-amber-300">○ NOT encrypted</span>';
+  if (s.remote.encrypted) $('remote-addrs').innerHTML = s.remote.addresses.length ? s.remote.addresses.map((a) => `https://${a}:${s.remote.tlsPort} <span class="text-slate-500">(pair page: http://${a}:${s.remote.port})</span>`).join('<br>') : 'No network connection';
+  const devs = s.remote.devices ?? [];
+  $('dev-count').textContent = devs.length ? `${devs.length} paired` : 'none yet';
+  $('remote-devices').innerHTML = devs.length ? devs.map((dv) => `<li class="flex items-center gap-2"><span class="text-cyan-100">📱 ${esc(dv.name)}</span><span class="text-slate-500">paired ${new Date(dv.createdAt).toLocaleDateString()} · ${esc(dv.ip.replace(/^::ffff:/, ''))}${dv.lastSeen ? ' · last seen ' + new Date(dv.lastSeen).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : ''}</span><button data-revoke="${esc(dv.id)}" class="ghost-btn ml-auto text-rose-300">Revoke</button></li>`).join('') : '<li class="text-slate-500">No phone has paired with a PIN yet.</li>';
+  $('remote-devices').querySelectorAll<HTMLButtonElement>('[data-revoke]').forEach((b) => b.addEventListener('click', async (e) => { e.preventDefault(); const r = await bridge.revokeDevice(b.dataset.revoke!); settings = r.settings; syncSettings(); toast(r.ok ? 'Phone revoked — it can no longer connect' : 'Already removed'); }));
+  ($('btn-revoke-all') as HTMLButtonElement).disabled = !devs.length;
   $('pin-expiry').textContent = s.remote.pinExpiresAt ? `· valid until ${new Date(s.remote.pinExpiresAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : '';
   if (!s.firstRunDone && !CAPTURE && !wizardShown) openWizard();
   setToggle('tg-wake', s.wakeWord); setToggle('tg-screen', s.screenVision); setToggle('tg-camera', s.cameraVision);
@@ -479,9 +497,14 @@ $('btn-install-engine').addEventListener('click', async (e) => {
   const cal = settings?.media.calibration;
   const model = cal ? `${cal.checkpoint.replace(/\.safetensors$/, '')} (${/xl/i.test(cal.checkpoint) ? '6.9' : '2.1'} GB)` : 'a compact image model (2–7 GB)';
   const repair = !!settings?.media.localStatus.installed;
+  const engine = ($<HTMLSelectElement>('set-install-engine').value === 'forge' ? 'forge' : 'comfyui') as 'comfyui' | 'forge';
   // large downloads only with explicit consent
-  if (!confirm(`${repair ? 'Re-calibrate / repair' : 'Install'} the local image engine?\n\n• Folder: ${dir || 'default'}\n• Downloads: ${repair ? 'only missing or corrupt files' : `ComfyUI portable (~2 GB, ~6 GB unpacked) + ${model} + Real-ESRGAN upscaler (64 MB)`}\n• Checksums are verified; a test image is rendered at the end.\n\nContinue?`)) return;
-  const r = await bridge.installImageEngine(dir); toast(r.message);
+  if (engine === 'comfyui') {
+    if (!confirm(`${repair ? 'Re-calibrate / repair' : 'Install'} the local image engine (ComfyUI)?\n\n• Folder: ${dir || 'default'}\n• Downloads: ${repair ? 'only missing or corrupt files' : `ComfyUI portable (~2 GB, ~6 GB unpacked) + ${model} + Real-ESRGAN upscaler (64 MB)`}\n• The ComfyUI package and the model are checked against their published SHA-256; a test image is rendered at the end.\n\nContinue?`)) return;
+    const r = await bridge.installImageEngine(dir, 'comfyui'); toast(r.message); return;
+  }
+  if (!confirm(`Install Stable Diffusion WebUI Forge?\n\n• Folder: ${(dir || 'default') + '\\Forge'}\n• Downloads: Forge one-click package (~1.9 GB, ~6 GB unpacked) + ${model} + Real-ESRGAN upscaler (64 MB). Its first start also installs some Python packages.\n• NVIDIA graphics only.\n\nIMPORTANT: the official Forge package has NO published checksum, so it cannot be verified. S.A.M.M.I. downloads it only from the official GitHub release, checks its exact size, and records the SHA-256 it computed. The model and upscaler are checksum-verified.\n\nComfyUI is the checksum-verified choice. Install Forge anyway?`)) return;
+  const r = await bridge.installImageEngine(dir, 'forge', true); toast(r.message);
 });
 $('btn-calibrate').addEventListener('click', async (e) => { e.preventDefault(); settings = await bridge.calibrateImageEngine(); syncSettings(); toast(settings.media.calibration ? `Calibrated: ${settings.media.calibration.profile} profile for ${settings.media.calibration.gpu}` : 'No GPU detected — CPU profile'); });
 $<HTMLInputElement>('set-enginedir').addEventListener('change', (e) => mediaPatch({ localEngineDir: (e.target as HTMLInputElement).value.trim() }));
@@ -489,6 +512,8 @@ $('tg-autostart').addEventListener('click', (e) => { e.preventDefault(); mediaPa
 $('tg-freeonline').addEventListener('click', (e) => { e.preventDefault(); mediaPatch({ freeOnline: !settings!.media.freeOnline }); });
 $<HTMLSelectElement>('set-quality').addEventListener('change', (e) => mediaPatch({ quality: (e.target as HTMLSelectElement).value }));
 $<HTMLSelectElement>('set-aspect').addEventListener('change', (e) => mediaPatch({ aspect: (e.target as HTMLSelectElement).value }));
+$<HTMLSelectElement>('set-profile').addEventListener('change', (e) => { const v = (e.target as HTMLSelectElement).value; mediaPatch({ profile: v }); if (v === 'lowvram') toast('Low-VRAM profile: smaller first pass, no hires pass; the engine gets its low-VRAM flag the next time it starts.'); if (v === 'quality') toast('Quality profile: slower, and it may run out of memory on a 4 GB card.'); });
+$<HTMLSelectElement>('set-install-engine').addEventListener('change', (e) => mediaPatch({ installEngine: (e.target as HTMLSelectElement).value }));
 $('tg-mature').addEventListener('click', (e) => {
   e.preventDefault();
   if (settings!.media.mature) return mediaPatch({ mature: false });
@@ -505,6 +530,17 @@ $('btn-install-voice').addEventListener('click', async (e) => { e.preventDefault
 $('tg-remote').addEventListener('click', (e) => { e.preventDefault(); applySettings({ remote: { ...settings!.remote, enabled: !settings!.remote.enabled } }); });
 $('tg-remote-approve').addEventListener('click', (e) => { e.preventDefault(); applySettings({ remote: { ...settings!.remote, allowApprovals: !settings!.remote.allowApprovals } }); });
 $<HTMLInputElement>('set-remoteport').addEventListener('change', (e) => applySettings({ remote: { ...settings!.remote, port: Number((e.target as HTMLInputElement).value) || 47825 } }));
+$('tg-remote-tls').addEventListener('click', (e) => {
+  e.preventDefault();
+  if (settings!.remote.tls && !confirm('Turn OFF encryption for the phone link?\n\nEveryone on the same Wi-Fi could then read your chats, screenshots and keys. Keep it on unless you are troubleshooting.')) return;
+  applySettings({ remote: { ...settings!.remote, tls: !settings!.remote.tls } });
+});
+$('tg-remote-plain').addEventListener('click', (e) => {
+  e.preventDefault();
+  if (!settings!.remote.allowPlain && !confirm('Allow old unencrypted app versions (1.3.1 and earlier)?\n\nTheir traffic, including the access key, travels as plain text on your Wi-Fi. Updating the app is the safer fix.')) return;
+  applySettings({ remote: { ...settings!.remote, allowPlain: !settings!.remote.allowPlain } });
+});
+$('btn-revoke-all').addEventListener('click', async (e) => { e.preventDefault(); if (!confirm('Revoke every paired phone? They will need to pair again with a new PIN.')) return; const r = await bridge.revokeDevice('*'); settings = r.settings; syncSettings(); toast(`Revoked ${r.removed} phone(s)`); });
 $('btn-remote-key').addEventListener('click', async (e) => { e.preventDefault(); settings = await bridge.regenerateRemoteKey(); syncSettings(); toast('New access key — pair the phone again (QR or PIN)'); });
 $('btn-remote-pin').addEventListener('click', async (e) => { e.preventDefault(); settings = await bridge.newPairingPin(); syncSettings(); toast('New pairing PIN'); });
 
@@ -604,6 +640,11 @@ function toast(msg: string) {
   toastT = window.setTimeout(() => t.classList.add('hidden'), 3800);
 }
 
+// ------------------------------------------------------------------ Studio panel
+const studio = initStudio({ bridge, toast, esc, settings: () => settings });
+$('btn-studio').addEventListener('click', () => { $('settings').classList.add('hidden'); studio.open(); });
+$('btn-open-studio').addEventListener('click', (e) => { e.preventDefault(); $('settings').classList.add('hidden'); studio.open(); });
+
 // ------------------------------------------------------------------ events from main
 bridge.onEvent((ev: HudEvent) => {
   switch (ev.type) {
@@ -618,11 +659,12 @@ bridge.onEvent((ev: HudEvent) => {
     case 'stop-speaking': speaker.stop(); renderState(); break;
     case 'settings': {
       const first = !settings;
-      settings = ev.payload as PublicSettings; syncSettings();
+      settings = ev.payload as PublicSettings; syncSettings(); if (studio.isOpen()) studio.refresh();
       if (first && settings.wakeWord && !CAPTURE) mic.startWake().then(() => $('btn-mic').classList.add('live')).catch(() => {});
       break;
     }
     case 'toast': toast(String(ev.payload)); break;
+    case 'studio': studio.status(String((ev.payload as any)?.status ?? '')); break;
     case 'visibility': core.setVisible(!!ev.payload); break;
     case 'listen': if (mic.pttHeld || recordingNow) pttUp(); else { pttDown().then(() => { mic.pttHeld = false; }); } break; // global hotkey: auto-stop on silence
     case 'camera-request': (camStream ? Promise.resolve() : startCamera()).then(() => setTimeout(() => { sendFrame(); if (!settings?.cameraVision) setTimeout(stopCamera, 4000); }, 700)).catch(() => toast('Camera unavailable')); break;
@@ -635,7 +677,8 @@ bridge.onEvent((ev: HudEvent) => {
         if (CAPTURE && p.core === 'speaking') speaker.speaking = false;
       }
       if ('open' in p) {
-        $('settings').classList.add('hidden'); $('wizard').classList.add('hidden');
+        $('settings').classList.add('hidden'); $('wizard').classList.add('hidden'); studio.close();
+        if (p.open === 'studio') studio.open();
         if (typeof p.open === 'string' && p.open.startsWith('settings')) { $('settings').classList.remove('hidden'); showTab(p.open.split(':')[1] ?? 'ai'); }
         if (p.open === 'wizard') { wizPage = p.page ?? 0; openWizard(); }
       }

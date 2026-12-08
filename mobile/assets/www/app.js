@@ -11,19 +11,27 @@ const PERSONA = "IDENTITY\n- You are S.A.M.M.I. — but everyone calls you Sammy
 const pending = new Map();
 let reqId = 0;
 window.__nativeHttp = (id, status, body) => { const p = pending.get(id); if (p) { pending.delete(id); p({ status, body }); } };
-function http(method, url, headers = {}, body = null, timeoutMs = 30000) {
+/** Requests to the paired PC over HTTPS trust only its pinned certificate (SHA-256 from the pairing QR code). */
+function pinFor(url) {
+  const fp = pref.get('pcFp'), base = pref.get('pcUrl').replace(/\/+$/, '');
+  return fp && base && url.startsWith('https://') && url.startsWith(base + '/') ? fp : '';
+}
+function http(method, url, headers = {}, body = null, timeoutMs = 30000, pin) {
   if (N) {
+    const fp = pin !== undefined ? pin : pinFor(url);
     return new Promise((resolve) => {
       const id = 'r' + (++reqId);
       pending.set(id, resolve);
-      N.http(id, method, url, JSON.stringify(headers), body == null ? '' : body, timeoutMs);
+      if (fp && N.httpPinned) N.httpPinned(id, method, url, JSON.stringify(headers), body == null ? '' : body, timeoutMs, fp);
+      else if (url.startsWith('https://') && fp) resolve({ status: 0, body: 'This app version cannot pin the PC certificate.' });
+      else N.http(id, method, url, JSON.stringify(headers), body == null ? '' : body, timeoutMs);
     });
   }
   const ac = new AbortController(); const t = setTimeout(() => ac.abort(), timeoutMs);
   return fetch(url, { method, headers, body, signal: ac.signal }).then(async (r) => ({ status: r.status, body: await r.text() })).catch((e) => ({ status: 0, body: String(e) })).finally(() => clearTimeout(t));
 }
-async function json(method, url, headers, body, timeoutMs) {
-  const r = await http(method, url, { 'Content-Type': 'application/json', ...headers }, body ? JSON.stringify(body) : null, timeoutMs);
+async function json(method, url, headers, body, timeoutMs, pin) {
+  const r = await http(method, url, { 'Content-Type': 'application/json', ...headers }, body ? JSON.stringify(body) : null, timeoutMs, pin);
   let j = null; try { j = JSON.parse(r.body); } catch { /* not json */ }
   return { status: r.status, json: j, text: r.body };
 }
@@ -172,8 +180,10 @@ async function connect(quiet) {
     return true;
   }
   pc.online = false;
-  setConn(pref.get('aiKey') ? 'warn' : 'bad', r.status === 401 ? 'Wrong key' : pref.get('aiKey') ? 'Standalone' : 'PC offline');
-  if (!quiet) toast(r.status === 401 ? 'The access key is wrong — copy it from PC Settings → Phone App.' : r.status === 0 ? 'Cannot reach the PC. Same Wi-Fi? Phone access enabled on the PC?' : `PC answered ${r.status}`);
+  setConn(pref.get('aiKey') ? 'warn' : 'bad', r.status === 401 ? 'Wrong key' : r.status === 426 ? 'Pair again' : pref.get('aiKey') ? 'Standalone' : 'PC offline');
+  if (!quiet && r.status === 426) { toast('Your PC now uses an encrypted connection — pair again with the QR code or PIN (Settings).'); return false; }
+  if (!quiet && r.status === 0 && /fingerprint|certificate/i.test(r.text || '')) { toast('The PC certificate changed — pair again with the QR code to trust the new one.'); return false; }
+  if (!quiet) toast(r.status === 401 ? 'The access key is wrong or this phone was revoked — pair again from PC Settings → Phone App.' : r.status === 0 ? 'Cannot reach the PC. Same Wi-Fi? Phone access enabled on the PC?' : `PC answered ${r.status}`);
   return false;
 }
 
@@ -398,26 +408,47 @@ function memoryBlock() {
   return facts.length ? 'REMEMBERED ABOUT THE USER (synced from the PC)\n' + facts.map((x) => '- ' + x).join('\n') : '';
 }
 
-/** Exchange the one-time PIN (or a scanned QR link) for the PC access key. */
-async function pairWith(url, pin) {
+const shortFp = (fp) => (String(fp || '').slice(0, 16).match(/.{4}/g) || []).join(' ').toUpperCase();
+function showSecurity() {
+  const el = $('s-sec'); if (!el) return;
+  const fp = pref.get('pcFp'), url = pref.get('pcUrl');
+  el.textContent = !url ? '' : fp && url.startsWith('https://') ? `🔒 Encrypted · PC certificate ${shortFp(fp)} (should match PC Settings → Phone App)` : '⚠ Not encrypted — pair again with the QR code after updating S.A.M.M.I. on the PC.';
+}
+
+/** Normalise a typed address; ask the PC (plain port) whether it serves an encrypted API, and where. */
+async function discover(url) {
   url = (url || '').trim(); if (url && !/^https?:\/\//.test(url)) url = 'http://' + url;
   if (url && !/:\d+(\/|$)/.test(url.replace(/^https?:\/\//, '')) && url.startsWith('http://')) url += ':47825';
   url = url.replace(/\/+$/, '');
+  if (!url.startsWith('http://')) return { url, fp: '' };
+  const r = await json('GET', url + '/api/ping', {}, null, 6000, '');
+  const t = r.json && r.json.tls;
+  if (t && t.port && /^[0-9a-f]{64}$/i.test(t.fp || '')) return { url: url.replace(/:\d+$/, ':' + t.port).replace(/^http:/, 'https:'), fp: t.fp.toLowerCase(), discovered: true };
+  return { url, fp: '' };
+}
+
+/** Exchange the one-time PIN (or a scanned QR link) for this phone's own key. `fp` comes from the QR code. */
+async function pairWith(url, pin, fp) {
   pin = String(pin || '').replace(/\D/g, '');
   if (!url || pin.length !== 6) { toast('Enter the PC address and the 6-digit PIN from PC Settings → Phone App.'); return false; }
-  const r = await json('POST', url + '/api/pair', { 'Content-Type': 'application/json' }, { pin }, 10000);
+  let target = { url: String(url).trim().replace(/\/+$/, ''), fp: /^[0-9a-f]{64}$/i.test(fp || '') ? fp.toLowerCase() : '' };
+  if (!target.fp || !target.url.startsWith('https://')) target = await discover(url);
+  if (target.discovered) toast(`Encrypted PC found — certificate ${shortFp(target.fp)}. Check it matches the PC screen.`);
+  const r = await json('POST', target.url + '/api/pair', { 'Content-Type': 'application/json' }, { pin }, 10000, target.fp);
   if (r.status === 200 && r.json && r.json.key) {
-    pref.set('pcUrl', url); pref.set('pcKey', r.json.key); $('s-url').value = url; $('s-key').value = r.json.key; $('s-pin').value = '';
+    pref.set('pcFp', target.fp); pref.set('pcUrl', target.url); pref.set('pcKey', r.json.key);
+    $('s-url').value = target.url; $('s-key').value = r.json.key; $('s-pin').value = '';
+    showSecurity();
     const ok = await connect(false);
-    toast(ok ? 'Paired with S.A.M.M.I. on your PC ✓' : 'Paired — connecting…');
+    toast(ok ? `Paired with S.A.M.M.I. ✓${target.fp ? ' · encrypted ' + shortFp(target.fp) : ' · NOT encrypted'}` : 'Paired — connecting…');
     if (ok) switchTab('pc');
     return true;
   }
-  toast(r.status === 401 ? 'Wrong PIN — check the PC screen.' : r.status === 410 ? 'That PIN expired — press New PIN on the PC.' : r.status === 429 ? 'Too many tries — wait a minute.' : r.status === 0 ? 'Cannot reach the PC. Same Wi-Fi? Phone access on?' : `Pairing failed (${r.status})`);
+  toast(r.status === 401 ? 'Wrong PIN — check the PC screen.' : r.status === 410 ? 'That PIN expired — press New PIN on the PC.' : r.status === 429 ? 'Too many tries — wait a minute.' : r.status === 426 ? 'The PC needs an encrypted connection — scan its QR code.' : r.status === 0 ? (/fingerprint|certificate/i.test(r.text || '') ? 'Certificate mismatch — the address does not belong to your PC. Scan the QR code again.' : 'Cannot reach the PC. Same Wi-Fi? Phone access on?') : `Pairing failed (${r.status})`);
   return false;
 }
 window.__pairLink = (link) => {
-  try { const u = new URL(link.replace(/^sammi:\/\//, 'http://x/')); pairWith(u.searchParams.get('u'), u.searchParams.get('p')); }
+  try { const u = new URL(link.replace(/^sammi:\/\//, 'http://x/')); pairWith(u.searchParams.get('u'), u.searchParams.get('p'), u.searchParams.get('fp')); }
   catch { toast('That pairing link is not valid.'); }
 };
 $('s-pair').onclick = () => pairWith($('s-url').value, $('s-pin').value);
@@ -436,11 +467,15 @@ $('screen-refresh').onclick = showScreen;
 $('screen-close').onclick = () => $('screen-view').classList.add('hidden');
 
 $('s-test').onclick = async () => {
-  let u = $('s-url').value.trim(); if (u && !/^https?:\/\//.test(u)) u = 'http://' + u;
-  if (u && !/:\d+(\/|$)/.test(u.replace(/^https?:\/\//, '')) && u.startsWith('http://')) u += ':47825';
-  pref.set('pcUrl', u); pref.set('pcKey', $('s-key').value.trim()); $('s-url').value = u;
+  const typed = $('s-url').value.trim();
+  // keep the pinned certificate when the address did not change; a new plain address is upgraded via /api/ping
+  const t = typed.replace(/\/+$/, '') === pref.get('pcUrl') && pref.get('pcFp') ? { url: pref.get('pcUrl'), fp: pref.get('pcFp') } : await discover(typed);
+  if (t.discovered) toast(`Encrypted PC found — certificate ${shortFp(t.fp)}. Check it matches the PC screen.`);
+  pref.set('pcFp', t.fp || ''); pref.set('pcUrl', t.url); pref.set('pcKey', $('s-key').value.trim()); $('s-url').value = t.url;
+  showSecurity();
   if (await connect(false)) toast('Connected to S.A.M.M.I. on your PC ✓');
 };
+showSecurity();
 ['s-prov', 's-akey', 's-model', 's-route', 's-tts', 's-lang', 's-voicesrc', 's-pitch', 's-rate'].forEach((id) => $(id).addEventListener('change', () => {
   const map = { 's-prov': 'aiProv', 's-akey': 'aiKey', 's-model': 'aiModel', 's-route': 'route', 's-tts': 'tts', 's-lang': 'lang', 's-voicesrc': 'voiceSrc', 's-pitch': 'ttsPitch', 's-rate': 'ttsRate' };
   pref.set(map[id], $(id).value.trim()); connect(true);

@@ -43,6 +43,12 @@ export function calibrate(hw: Hardware, want: 'auto' | 'sd15' | 'sdxl' = 'auto')
   return { profile, model, checkpoint: 'DreamShaper_8_pruned.safetensors', flags, width: big ? 768 : 512, height: big ? 768 : 512, steps: profile === 'cpu' ? 12 : big ? 24 : 20, cfg: 6, sampler: 'dpmpp_2m', scheduler: 'karras', idleUnloadMin: idle[profile], stopAfterIdleMin: 20 };
 }
 
+/** Forge launch flags per profile. Mirrors Setup-ImageEngine.ps1 -Engine forge (kept in sync by a unit test). */
+export function forgeFlags(profile: Profile): string[] {
+  const extra: Record<Profile, string[]> = { high: [], normal: [], lowvram: ['--always-offload-from-vram'], novram: ['--always-no-vram'], cpu: ['--always-cpu', '--skip-torch-cuda-test'] };
+  return ['--api', '--port', '7860', '--skip-version-check', ...extra[profile]];
+}
+
 let hwCache: Hardware | null = null;
 /** nvidia-smi first; otherwise the 64-bit VRAM size from the display-adapter registry keys. */
 export async function detectHardware(): Promise<Hardware> {
@@ -84,7 +90,10 @@ function readManifest(dir: string): EngineInstall | null {
   try {
     const m = JSON.parse(fs.readFileSync(f, 'utf8').replace(/^\uFEFF/, ''));
     if (!m?.main || !exists(m.main) || !exists(m.python)) return null;
-    return { kind: m.kind ?? 'comfyui', root: m.root, python: m.python, main: m.main, args: Array.isArray(m.args) ? m.args : BASE_FLAGS.slice(), url: m.url ?? 'http://127.0.0.1:8188', cwd: m.root, manifest: m };
+    const kind: EngineKind = ['comfyui', 'forge', 'a1111'].includes(m.kind) ? m.kind : 'comfyui';
+    // WebUIs (Forge / A1111) must run from the folder that holds launch.py; ComfyUI portable from its root
+    const cwd = typeof m.cwd === 'string' && exists(m.cwd) ? m.cwd : kind === 'comfyui' ? m.root : path.dirname(m.main);
+    return { kind, root: m.root, python: m.python, main: m.main, args: Array.isArray(m.args) ? m.args : BASE_FLAGS.slice(), url: m.url ?? (kind === 'comfyui' ? 'http://127.0.0.1:8188' : 'http://127.0.0.1:7860'), cwd, manifest: m };
   } catch { return null; }
 }
 
@@ -105,6 +114,26 @@ export function candidateDirs(extra: string[] = []): string[] {
     }
   }
   return [...out];
+}
+
+/** Re-order installs for the user's choice (Settings → Local image engine): ComfyUI first, or Forge / A1111 first. */
+export function preferKind(list: EngineInstall[], pref: 'auto' | 'comfyui' | 'a1111' | string): EngineInstall[] {
+  if (pref !== 'comfyui' && pref !== 'a1111') return list;
+  const want = (e: EngineInstall) => (pref === 'comfyui' ? e.kind === 'comfyui' : e.kind !== 'comfyui');
+  return [...list.filter(want), ...list.filter((e) => !want(e))];
+}
+
+/** Environment for the engine process. Forge's one-click package ships its own git + Python (environment.bat adds them to PATH). */
+export function engineEnv(e: EngineInstall, base: NodeJS.ProcessEnv = process.env, has: (p: string) => boolean = exists): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...base, PYTHONUNBUFFERED: '1', COMMANDLINE_ARGS: e.kind === 'comfyui' ? base.COMMANDLINE_ARGS : e.args.join(' ') };
+  if (e.kind !== 'comfyui') {
+    const extra = [path.join(e.root, 'system', 'git', 'bin'), path.join(e.root, 'system', 'python'), path.join(e.root, 'system', 'python', 'Scripts')].filter(has);
+    if (extra.length) {
+      const key = Object.keys(env).find((k) => k.toUpperCase() === 'PATH') ?? 'PATH';
+      env[key] = [...extra, env[key] ?? ''].join(path.delimiter);
+    }
+  }
+  return env;
 }
 
 export function findEngines(extra: string[] = []): EngineInstall[] {
@@ -133,6 +162,10 @@ export class ImageEngineManager {
   active: EngineInstall | null = null;
   log: (m: string) => void = () => {};
   extraDirs: () => string[] = () => [];
+  /** 'auto' | 'comfyui' | 'a1111' (Forge counts as a WebUI) — Settings → Local image engine */
+  prefer: () => string = () => 'auto';
+  /** extra launch flags (manual Low-VRAM profile), applied when S.A.M.M.I. starts the engine */
+  extraArgs: (e: EngineInstall) => string[] = () => [];
 
   installs(force = false): EngineInstall[] {
     if (!force && this.cached && Date.now() - this.cached.at < 60_000) return this.cached.list;
@@ -142,7 +175,7 @@ export class ImageEngineManager {
   }
 
   /** Best install (or null). */
-  best(): EngineInstall | null { return this.installs()[0] ?? null; }
+  best(): EngineInstall | null { return preferKind(this.installs(), this.prefer())[0] ?? null; }
   get startedByUs() { return !!this.child; }
 
   /** Start the best install if it isn't already serving. Resolves true when the API answers. */
@@ -156,10 +189,11 @@ export class ImageEngineManager {
         if (!this.child) {
           const logFile = path.join(ensureDir(paths.logs), 'image-engine.log');
           const out = fs.openSync(logFile, 'a');
-          const args = e.kind === 'comfyui' ? ['-s', e.main, ...e.args] : [e.main, ...e.args];
+          const flags = [...e.args, ...this.extraArgs(e)];
+          const args = e.kind === 'comfyui' ? ['-s', e.main, ...flags] : [e.main, ...flags];
           note(`🎨 Warming up the local image engine (${e.kind === 'comfyui' ? 'ComfyUI' : e.kind === 'forge' ? 'Forge' : 'Automatic1111'}) — first start takes a minute…`);
           this.log(`image engine: starting ${e.python} ${args.join(' ')}`);
-          const env = { ...process.env, PYTHONUNBUFFERED: '1', COMMANDLINE_ARGS: e.kind === 'comfyui' ? process.env.COMMANDLINE_ARGS : e.args.join(' ') };
+          const env = engineEnv({ ...e, args: flags });
           this.child = spawn(e.python, args, { cwd: e.cwd, windowsHide: true, stdio: ['ignore', out, out], env });
           this.child.on('exit', (code) => { this.log(`image engine exited (${code})`); this.child = null; try { fs.closeSync(out); } catch { /* ignore */ } });
         }

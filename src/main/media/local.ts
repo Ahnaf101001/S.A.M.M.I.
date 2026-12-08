@@ -6,7 +6,8 @@ import * as path from 'path';
 import { spawn } from 'child_process';
 import type { ImageRequest, VideoRequest, MediaResult } from './common';
 import { poll, extFromMime, sizeFor, aspectOf, ASPECTS } from './common';
-import { ratioOf, planLocal, nativeBase, LocalPlan } from './quality';
+import { ratioOf, planLocal, nativeBase, LocalPlan, imageDims } from './quality';
+import { a1111Sampler, a1111Scheduler } from './profile';
 
 const trim = (u: string) => u.replace(/\/+$/, '');
 
@@ -177,7 +178,7 @@ export async function comfyUpscale(url: string, src: { buf: Buffer; ext: string 
   return { ...o, upscaler: up };
 }
 
-export interface ComfyImageOpts { checkpoint?: string; workflowFile?: string; tune?: SamplerTune; lowMemory?: boolean; baseOverride?: number; signal?: AbortSignal; onTick?: (s: number) => void; onPlan?: (p: LocalPlan, ckpt: string, upscaler?: string) => void }
+export interface ComfyImageOpts { checkpoint?: string; workflowFile?: string; tune?: SamplerTune; lowMemory?: boolean; baseOverride?: number; noHires?: boolean; signal?: AbortSignal; onTick?: (s: number) => void; onPlan?: (p: LocalPlan, ckpt: string, upscaler?: string) => void }
 
 export async function comfyImage(url: string, r: ImageRequest, opts: ComfyImageOpts): Promise<MediaResult> {
   const target = r.target ?? { width: r.width, height: r.height };
@@ -191,7 +192,7 @@ export async function comfyImage(url: string, r: ImageRequest, opts: ComfyImageO
   const ckpt = opts.checkpoint && ckpts.includes(opts.checkpoint) ? opts.checkpoint : ckpts[0];
   if (!ckpt) throw new Error('ComfyUI has no checkpoints. Run “Install & Calibrate Local Image Engine”, or put a model in ComfyUI/models/checkpoints.');
   const upscaler = pickUpscaler(await comfyUpscalers(url));
-  const plan = planLocal(target, nativeBase(ckpt), { upscaler: !!upscaler, lowMemory: !!opts.lowMemory, baseOverride: opts.baseOverride });
+  const plan = planLocal(target, nativeBase(ckpt), { upscaler: !!upscaler, lowMemory: !!opts.lowMemory, baseOverride: opts.baseOverride, noHires: opts.noHires });
   opts.onPlan?.(plan, ckpt, upscaler);
   const graph = comfyPipelineGraph(ckpt, r, plan, { tune: opts.tune, upscaler });
   const o = await comfyRun(url, graph, 'image', 20 * 60_000, opts.signal, opts.onTick);
@@ -218,30 +219,110 @@ export async function comfyVideo(url: string, r: VideoRequest, workflowFile: str
 }
 
 // ------------------------------------------------------------------ AUTOMATIC1111 / Forge
-export async function a1111Image(url: string, r: ImageRequest, o: { signal?: AbortSignal; lowMemory?: boolean; baseOverride?: number } = {}): Promise<MediaResult> {
+export interface A1111Opts { signal?: AbortSignal; lowMemory?: boolean; baseOverride?: number; noHires?: boolean; tune?: SamplerTune; label?: string }
+
+/** Sampler fields of an Automatic1111 / Forge request (ComfyUI ids → WebUI names; scheduler only when chosen). */
+export function a1111TuneFields(tune: SamplerTune | undefined): { cfg_scale: number; sampler_name: string; scheduler?: string } {
+  const out: { cfg_scale: number; sampler_name: string; scheduler?: string } = { cfg_scale: tune?.cfg ?? 7, sampler_name: a1111Sampler(tune?.sampler) ?? 'Euler a' };
+  const sch = a1111Scheduler(tune?.scheduler);
+  if (sch) out.scheduler = sch;
+  return out;
+}
+
+async function a1111Model(base: string, signal?: AbortSignal): Promise<string> {
+  try { const opt: any = await (await fetch(base + '/sdapi/v1/options', { signal })).json(); return String(opt?.sd_model_checkpoint ?? ''); } catch { return ''; }
+}
+
+/** Extras tab: R-ESRGAN 4x+ (or Lanczos) to an exact size; null when the WebUI could not do it. */
+async function a1111Upscale(base: string, b64: string, target: { width: number; height: number }, model: boolean, signal?: AbortSignal): Promise<string | null> {
+  const up = await fetch(base + '/sdapi/v1/extra-single-image', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, signal,
+    body: JSON.stringify({ image: b64, resize_mode: 1, upscaling_resize_w: target.width, upscaling_resize_h: target.height, upscaling_crop: true, upscaler_1: model ? 'R-ESRGAN 4x+' : 'Lanczos', upscaler_2: 'None', extras_upscaler_2_visibility: 0 }),
+  });
+  const uj: any = await up.json().catch(() => ({}));
+  return up.ok && uj.image ? String(uj.image).replace(/^data:[^,]+,/, '') : null;
+}
+
+export async function a1111Image(url: string, r: ImageRequest, o: A1111Opts = {}): Promise<MediaResult> {
   const base = trim(url);
   const target = r.target ?? { width: r.width, height: r.height };
-  let model = '';
-  try { const opt: any = await (await fetch(base + '/sdapi/v1/options', { signal: o.signal })).json(); model = String(opt?.sd_model_checkpoint ?? ''); } catch { /* ignore */ }
-  const plan = planLocal(target, nativeBase(model), { upscaler: true, lowMemory: !!o.lowMemory, baseOverride: o.baseOverride });
-  const body: any = { prompt: r.prompt, negative_prompt: r.negative, steps: r.steps, width: plan.base.width, height: plan.base.height, cfg_scale: 7, sampler_name: 'Euler a', seed: r.seed, batch_size: 1, n_iter: 1 };
+  let model = await a1111Model(base, o.signal);
+  const plan = planLocal(target, nativeBase(model), { upscaler: true, lowMemory: !!o.lowMemory, baseOverride: o.baseOverride, noHires: o.noHires });
+  const body: any = { prompt: r.prompt, negative_prompt: r.negative, steps: r.steps, width: plan.base.width, height: plan.base.height, ...a1111TuneFields(o.tune), seed: r.seed, batch_size: 1, n_iter: 1 };
   if (plan.hires > 1) Object.assign(body, { enable_hr: true, hr_scale: Number(plan.hires.toFixed(3)), hr_upscaler: 'Latent', denoising_strength: 0.45, hr_second_pass_steps: Math.max(10, Math.round(r.steps * 0.6)) });
   const res = await fetch(base + '/sdapi/v1/txt2img', { method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: o.signal, body: JSON.stringify(body) });
   const j: any = await res.json().catch(() => ({}));
-  if (!res.ok || !j.images?.[0]) throw new Error('Automatic1111 error: ' + JSON.stringify(j.detail ?? j.error ?? j).slice(0, 300));
+  if (!res.ok || !j.images?.[0]) throw new Error(`${o.label ?? 'Automatic1111'} error: ` + JSON.stringify(j.detail ?? j.error ?? j).slice(0, 300));
   try { model = JSON.parse(j.info ?? '{}').sd_model_name ?? model; } catch { /* ignore */ }
   let b64: string = j.images[0].replace(/^data:[^,]+,/, '');
   let method: MediaResult['method'] = 'native';
   if (plan.upscale !== 'none') {
-    // Extras tab: R-ESRGAN 4x+ to the exact size (crop keeps the aspect exact)
-    const up = await fetch(base + '/sdapi/v1/extra-single-image', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: o.signal,
-      body: JSON.stringify({ image: b64, resize_mode: 1, upscaling_resize_w: target.width, upscaling_resize_h: target.height, upscaling_crop: true, upscaler_1: plan.upscale === 'model' ? 'R-ESRGAN 4x+' : 'Lanczos', upscaler_2: 'None', extras_upscaler_2_visibility: 0 }),
-    });
-    const uj: any = await up.json().catch(() => ({}));
-    if (up.ok && uj.image) { b64 = String(uj.image).replace(/^data:[^,]+,/, ''); method = plan.upscale === 'model' ? 'ai-upscale' : 'resampled'; }
+    const up = await a1111Upscale(base, b64, target, plan.upscale === 'model', o.signal);
+    if (up) { b64 = up; method = plan.upscale === 'model' ? 'ai-upscale' : 'resampled'; }
   }
-  return { buf: Buffer.from(b64, 'base64'), ext: 'png', engine: 'Automatic1111' + (model ? ' · ' + model : '') + (method === 'ai-upscale' ? ' · AI-upscaled (R-ESRGAN 4x+)' : ''), width: target.width, height: target.height, method, native: plan.decoded };
+  return { buf: Buffer.from(b64, 'base64'), ext: 'png', engine: (o.label ?? 'Automatic1111') + (model ? ' · ' + model : '') + (method === 'ai-upscale' ? ' · AI-upscaled (R-ESRGAN 4x+)' : ''), width: target.width, height: target.height, method, native: plan.decoded };
+}
+
+/** Size the model paints at for an edit: up to ~1.5× native pixels, same aspect as the target, multiples of 64. */
+export function editGenSize(target: { width: number; height: number }, native: number): { width: number; height: number } {
+  const k = Math.min(1, Math.sqrt(((native * 1.5) ** 2) / (target.width * target.height)));
+  return { width: Math.max(256, Math.round((target.width * k) / 64) * 64), height: Math.max(256, Math.round((target.height * k) / 64) * 64) };
+}
+
+/**
+ * Image-to-image / inpaint on Automatic1111 or Forge (/sdapi/v1/img2img). With a mask (white = repaint, black = keep)
+ * it inpaints; `fill` picks what the masked area starts from (1 = original pixels, 2 = latent noise for outpainting).
+ */
+export async function a1111Img2Img(url: string, src: { buf: Buffer; ext: string }, r: ImageRequest, denoise: number, o: A1111Opts & { mask?: Buffer; fill?: 0 | 1 | 2 | 3; maskBlur?: number; kind?: string } = {}): Promise<MediaResult> {
+  const base = trim(url);
+  const target = r.target ?? { width: r.width, height: r.height };
+  let model = await a1111Model(base, o.signal);
+  const gen = editGenSize(target, o.baseOverride ?? nativeBase(model));
+  const body: any = {
+    init_images: [src.buf.toString('base64')], prompt: r.prompt, negative_prompt: r.negative, steps: Math.max(r.steps, Math.ceil(12 / Math.max(0.2, denoise))),
+    ...a1111TuneFields(o.tune), seed: r.seed, width: gen.width, height: gen.height, denoising_strength: Math.max(0.05, Math.min(1, denoise)), resize_mode: 0, batch_size: 1, n_iter: 1,
+  };
+  if (o.mask) Object.assign(body, { mask: o.mask.toString('base64'), mask_blur: o.maskBlur ?? 4, inpainting_fill: o.fill ?? 1, inpaint_full_res: false, inpainting_mask_invert: 0 });
+  const res = await fetch(base + '/sdapi/v1/img2img', { method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: o.signal, body: JSON.stringify(body) });
+  const j: any = await res.json().catch(() => ({}));
+  if (!res.ok || !j.images?.[0]) throw new Error(`${o.label ?? 'Automatic1111'} img2img error: ` + JSON.stringify(j.detail ?? j.error ?? j).slice(0, 300));
+  try { model = JSON.parse(j.info ?? '{}').sd_model_name ?? model; } catch { /* ignore */ }
+  let b64: string = j.images[0].replace(/^data:[^,]+,/, '');
+  let method: MediaResult['method'] = 'native';
+  if (target.width !== gen.width || target.height !== gen.height) {
+    const bigger = target.width * target.height > gen.width * gen.height;
+    const up = await a1111Upscale(base, b64, target, bigger, o.signal);
+    if (up) { b64 = up; method = bigger ? 'ai-upscale' : 'resampled'; }
+  }
+  return { buf: Buffer.from(b64, 'base64'), ext: 'png', engine: `${o.label ?? 'Automatic1111'} ${o.kind ?? (o.mask ? 'inpaint' : 'img2img')}` + (model ? ' · ' + model : '') + ` · strength ${denoise.toFixed(2)}`, width: target.width, height: target.height, method, native: gen };
+}
+
+export interface Pad { left: number; top: number; right: number; bottom: number }
+/** Outpaint margins: multiples of 8, 0–1024 px per side. */
+export function cleanPad(p: Partial<Pad> | undefined): Pad {
+  const c = (n: unknown) => Math.max(0, Math.min(1024, Math.round((Number(n) || 0) / 8) * 8));
+  return { left: c(p?.left), top: c(p?.top), right: c(p?.right), bottom: c(p?.bottom) };
+}
+
+/**
+ * Outpaint input for WebUIs: the picture on a bigger canvas (new borders smeared from the edge pixels) and a mask that is
+ * white over the new area plus `overlap` px into the old picture so the seam is repainted. Made with FFmpeg.
+ */
+export async function padForOutpaint(src: { buf: Buffer; ext: string }, pad: Pad, overlap = 16, signal?: AbortSignal): Promise<{ image: Buffer; mask: Buffer; width: number; height: number }> {
+  const d = imageDims(src.buf);
+  if (!d) throw new Error('unreadable image');
+  const W = d.width + pad.left + pad.right, H = d.height + pad.top + pad.bottom;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sammi-pad-'));
+  try {
+    const inp = path.join(dir, 'in.' + (src.ext || 'png')), img = path.join(dir, 'img.png'), mask = path.join(dir, 'mask.png');
+    fs.writeFileSync(inp, src.buf);
+    const fill = [pad.left ? `left=${pad.left}` : '', pad.right ? `right=${pad.right}` : '', pad.top ? `top=${pad.top}` : '', pad.bottom ? `bottom=${pad.bottom}` : ''].filter(Boolean).join(':');
+    await runFfmpeg(['-y', '-loglevel', 'error', '-i', inp, '-vf', `format=rgb24,pad=${W}:${H}:${pad.left}:${pad.top}:gray${fill ? `,fillborders=${fill}:mode=smear` : ''}`, '-frames:v', '1', img], signal, 60_000);
+    const ox = pad.left ? overlap : 0, oy = pad.top ? overlap : 0;
+    const kw = d.width - ox - (pad.right ? overlap : 0), kh = d.height - oy - (pad.bottom ? overlap : 0);
+    await runFfmpeg(['-y', '-loglevel', 'error', '-f', 'lavfi', '-i', `color=c=white:s=${W}x${H}`, '-vf', `format=rgb24,drawbox=x=${pad.left + ox}:y=${pad.top + oy}:w=${Math.max(1, kw)}:h=${Math.max(1, kh)}:color=black:t=fill`, '-frames:v', '1', mask], signal, 60_000);
+    return { image: fs.readFileSync(img), mask: fs.readFileSync(mask), width: W, height: H };
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 }
 
 // ------------------------------------------------------------------ FFmpeg storyboard
@@ -440,4 +521,79 @@ export async function comfyImg2Img(url: string, src: { buf: Buffer; ext: string 
   const name = await comfyUpload(url, src.buf, src.ext, opts.signal);
   const o = await comfyRun(url, comfyImg2ImgGraph(ckpt, name, r, denoise, gen, { tune: opts.tune, upscaler, target }), 'image', 15 * 60_000, opts.signal);
   return { ...o, engine: `ComfyUI img2img · ${ckpt.replace(/\.(safetensors|ckpt)$/i, '')} · strength ${denoise.toFixed(2)}`, width: target.width, height: target.height, method: target.width * target.height > gen.width * gen.height ? (upscaler ? 'ai-upscale' : 'resampled') : 'native', native: gen };
+}
+
+// ------------------------------------------------------------------ inpaint / outpaint (ComfyUI)
+/**
+ * Inpaint or outpaint graph (core ComfyUI nodes only).
+ *  inpaint : source + mask picture (white = repaint). strength ≥ 0.99 → VAEEncodeForInpaint (fresh content),
+ *            lower → VAEEncode + SetLatentNoiseMask (keeps the original's structure inside the mask).
+ *  outpaint: ImagePadForOutpaint grows the canvas and makes the mask for the new border.
+ * The result is composited back over the original with the same mask, so unmasked pixels stay untouched.
+ */
+export function comfyMaskedGraph(ckpt: string, mode: 'inpaint' | 'outpaint', names: { src: string; mask?: string }, r: ImageRequest, denoise: number, gen: { width: number; height: number },
+  o: { tune?: SamplerTune; upscaler?: string; target?: { width: number; height: number }; pad?: Pad; feather?: number }) {
+  const sdxl = /xl|sdxl|pony|illustrious/i.test(ckpt);
+  const scale = (image: [string, number]) => ({ class_type: 'ImageScale', inputs: { upscale_method: 'lanczos', width: gen.width, height: gen.height, crop: 'disabled', image } });
+  const g: Record<string, any> = {
+    '1': { class_type: 'LoadImage', inputs: { image: names.src } },
+    '4': { class_type: 'CheckpointLoaderSimple', inputs: { ckpt_name: ckpt } },
+    '6': { class_type: 'CLIPTextEncode', inputs: { text: r.prompt, clip: ['4', 1] } },
+    '7': { class_type: 'CLIPTextEncode', inputs: { text: r.negative, clip: ['4', 1] } },
+  };
+  if (mode === 'outpaint') {
+    const p = o.pad ?? { left: 0, top: 0, right: 0, bottom: 0 };
+    g['30'] = { class_type: 'ImagePadForOutpaint', inputs: { image: ['1', 0], left: p.left, top: p.top, right: p.right, bottom: p.bottom, feathering: o.feather ?? 40 } };
+    g['2'] = scale(['30', 0]);
+    g['31'] = { class_type: 'MaskToImage', inputs: { mask: ['30', 1] } };
+    g['32'] = scale(['31', 0]);
+  } else {
+    if (!names.mask) throw new Error('inpainting needs a mask');
+    g['2'] = scale(['1', 0]);
+    g['20'] = { class_type: 'LoadImage', inputs: { image: names.mask } };
+    g['32'] = scale(['20', 0]);
+  }
+  g['22'] = { class_type: 'ImageToMask', inputs: { image: ['32', 0], channel: 'red' } };
+  const fresh = mode === 'outpaint' || denoise >= 0.99;
+  if (fresh) g['5'] = { class_type: 'VAEEncodeForInpaint', inputs: { pixels: ['2', 0], vae: ['4', 2], mask: ['22', 0], grow_mask_by: mode === 'outpaint' ? 8 : 10 } };
+  else {
+    g['5'] = { class_type: 'VAEEncode', inputs: { pixels: ['2', 0], vae: ['4', 2] } };
+    g['23'] = { class_type: 'SetLatentNoiseMask', inputs: { samples: ['5', 0], mask: ['22', 0] } };
+  }
+  const d = fresh ? 1 : Math.max(0.05, Math.min(1, denoise));
+  g['3'] = { class_type: 'KSampler', inputs: { seed: r.seed, steps: Math.max(r.steps, Math.ceil(12 / Math.max(0.2, d))), cfg: o.tune?.cfg ?? (sdxl ? 6 : 7), sampler_name: o.tune?.sampler ?? 'euler_ancestral', scheduler: o.tune?.scheduler ?? 'normal', denoise: d, model: ['4', 0], positive: ['6', 0], negative: ['7', 0], latent_image: fresh ? ['5', 0] : ['23', 0] } };
+  g['8'] = { class_type: 'VAEDecode', inputs: { samples: ['3', 0], vae: ['4', 2] } };
+  // feathered copy of the mask for the final blend, so hard-edged masks leave no visible seam
+  const r8 = Math.max(4, Math.min(31, Math.round(Math.max(gen.width, gen.height) / 96)));
+  g['25'] = { class_type: 'MaskToImage', inputs: { mask: ['22', 0] } };
+  g['26'] = { class_type: 'ImageBlur', inputs: { image: ['25', 0], blur_radius: r8, sigma: r8 / 2 } };
+  g['27'] = { class_type: 'ImageToMask', inputs: { image: ['26', 0], channel: 'red' } };
+  g['24'] = { class_type: 'ImageCompositeMasked', inputs: { destination: ['2', 0], source: ['8', 0], x: 0, y: 0, resize_source: false, mask: ['27', 0] } };
+  let image: [string, number] = ['24', 0];
+  const t = o.target ?? gen;
+  if (t.width * t.height > gen.width * gen.height && o.upscaler) {
+    g['12'] = { class_type: 'UpscaleModelLoader', inputs: { model_name: o.upscaler } };
+    g['13'] = { class_type: 'ImageUpscaleWithModel', inputs: { upscale_model: ['12', 0], image } };
+    image = ['13', 0];
+  }
+  if (t.width !== gen.width || t.height !== gen.height) { g['14'] = { class_type: 'ImageScale', inputs: { upscale_method: 'lanczos', width: t.width, height: t.height, crop: 'center', image } }; image = ['14', 0]; }
+  g['9'] = { class_type: 'SaveImage', inputs: { filename_prefix: mode === 'outpaint' ? 'SAMMI_outpaint' : 'SAMMI_inpaint', images: image } };
+  return g;
+}
+
+/** Inpaint (mask) or outpaint (pad) an existing picture on ComfyUI. `r.target` is the delivered size. */
+export async function comfyMasked(url: string, mode: 'inpaint' | 'outpaint', src: { buf: Buffer; ext: string }, r: ImageRequest, denoise: number,
+  opts: { mask?: Buffer; pad?: Pad; checkpoint?: string; tune?: SamplerTune; baseOverride?: number; signal?: AbortSignal }): Promise<MediaResult> {
+  const ckpts = await comfyCheckpoints(url);
+  const ckpt = opts.checkpoint && ckpts.includes(opts.checkpoint) ? opts.checkpoint : ckpts[0];
+  if (!ckpt) throw new Error('ComfyUI has no checkpoints.');
+  const target = r.target ?? { width: r.width, height: r.height };
+  const gen = editGenSize(target, opts.baseOverride ?? nativeBase(ckpt));
+  const upscaler = pickUpscaler(await comfyUpscalers(url));
+  const srcName = await comfyUpload(url, src.buf, src.ext, opts.signal);
+  const maskName = mode === 'inpaint' && opts.mask ? await comfyUpload(url, opts.mask, 'png', opts.signal) : undefined;
+  const graph = comfyMaskedGraph(ckpt, mode, { src: srcName, mask: maskName }, r, denoise, gen, { tune: opts.tune, upscaler, target, pad: opts.pad });
+  const o = await comfyRun(url, graph, 'image', 15 * 60_000, opts.signal);
+  const bigger = target.width * target.height > gen.width * gen.height;
+  return { ...o, engine: `ComfyUI ${mode} · ${ckpt.replace(/\.(safetensors|ckpt)$/i, '')}${mode === 'inpaint' ? ` · strength ${denoise.toFixed(2)}` : ''}`, width: target.width, height: target.height, method: bigger ? (upscaler ? 'ai-upscale' : 'resampled') : 'native', native: gen };
 }

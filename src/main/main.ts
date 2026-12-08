@@ -10,10 +10,12 @@ import { paths, ensureDir, PACKAGED } from './paths';
 import { loadSettings, updateSettings, setEnvKey, getKey, Settings, MEDIA_KEYS, KeyName, migrateEnvKeys, keysEncrypted } from './config';
 import { PERF, ollamaPolicy, shouldUnload } from './thermal';
 import { resolveProvider, checkInternet, Availability } from './modes';
-import { RemoteServer, lanAddresses } from './remote';
-import { listMedia, resolveMediaFile, cloudKeys } from './media';
+import { RemoteServer, lanAddresses, RemoteDevice } from './remote';
+import { ensureTls, shortFingerprint, compactFingerprint } from './tls';
+import { listMedia, resolveMediaFile, cloudKeys, generateImage, editImage, MediaEnv, MediaRefusal } from './media';
 import { localStatus, imageEngine } from './media';
 import { detectHardware, calibrate, Calibration, Hardware } from './media/engine';
+import { profileFlags } from './media/profile';
 import * as QRCode from 'qrcode';
 import { createLogger, closeLogger } from './logger';
 import { telemetry } from './telemetry';
@@ -28,7 +30,7 @@ import { ollama, gemini, openai } from './providers';
 import { tts } from './tts';
 import { stripWakeWord } from './lang';
 import { mentionsName, wakeAck, addressTerms } from './persona';
-import { runPS, psq } from './ps';
+import { runPS, psq, haltProcesses } from './ps';
 import { runCaptureDemo } from './capture';
 
 const log = createLogger('main');
@@ -70,6 +72,12 @@ let mediaStatus: Awaited<ReturnType<typeof localStatus>> = { comfyui: false, a11
 let engineCal: (Calibration & Hardware) | null = null;
 let engineInstalling = false;
 let pairQr = '';
+let tlsError = '';
+let remoteSig = '';
+let studioAbort: AbortController | null = null;
+/** Global emergency stop for automation; falls back if another app owns the first choice. */
+const ESTOP_KEYS = ['Control+Alt+Shift+X', 'Control+Alt+F12'];
+let estopKey = '';
 const startedAt = Date.now();
 const controlToken = crypto.randomBytes(16).toString('hex');
 
@@ -149,7 +157,10 @@ const remote: RemoteServer = new RemoteServer({
   log: (m) => log.info(m),
   memory: () => { const s = loadSettings(); return { userName: s.userName, addressAs: s.addressAs, facts: listMemories().map((f) => f.text).slice(0, 80) }; },
   screen: async () => { const img = await captureScreen('monitor'); agent.logEntry({ kind: 'system', text: '📱 Your phone viewed this screen.' }); return img; },
-  paired: (ip) => { agent.logEntry({ kind: 'system', text: `📱 Phone paired (${ip}). Its key is saved on the phone — that PIN is used up.` }); refreshPairing(true).catch(() => {}); },
+  paired: (ip) => { agent.logEntry({ kind: 'system', text: `📱 Phone paired (${ip})${remote.encrypted ? ' over an encrypted connection' : ''}. It has its own key now (revoke it any time in Settings → Phone App) — that PIN is used up.` }); refreshPairing(true).catch(() => {}); },
+  devices: () => loadSettings().remote.devices ?? [],
+  addDevice: (d: RemoteDevice) => { const r = loadSettings().remote; updateSettings({ remote: { ...r, devices: [...(r.devices ?? []), d].slice(-20) } }); log.info(`AUDIT remote: paired device ${d.id} "${d.name}" from ${d.ip}`); },
+  allowPlain: () => !!loadSettings().remote.allowPlain,
 });
 
 /** Keep a fresh pairing PIN + QR code while phone access is on (Settings → Phone App). */
@@ -159,16 +170,54 @@ async function refreshPairing(force = false) {
   const cur = remote.pin;
   const p = !force && cur && cur.expiresAt - Date.now() > 60_000 ? cur : remote.newPin();
   const addr = lanAddresses()[0];
-  pairQr = addr ? await QRCode.toDataURL(RemoteServer.pairLink(`http://${addr}:${remote.port}`, p.pin), { margin: 1, width: 220, color: { dark: '#031018', light: '#e0f7ff' } }) : '';
+  pairQr = addr ? await QRCode.toDataURL(RemoteServer.pairLink(`http://${addr}:${remote.port}`, p.pin) + (remote.encrypted ? `&fp=${compactFingerprint(remote.fingerprint)}` : ''), { margin: 1, width: 220, color: { dark: '#031018', light: '#e0f7ff' } }) : '';
   emit({ type: 'settings', payload: publicSettings() });
 }
 
 async function applyRemote() {
   const r = loadSettings().remote;
-  if (r.enabled && !remote.running) {
-    try { const port = await remote.start(r.port); log.info(`companion API listening on 0.0.0.0:${port}`); refreshPairing(true).catch(() => {}); agent.logEntry({ kind: 'system', text: `📱 Companion access on: ${lanAddresses().map((a) => `http://${a}:${port}`).join('  ') || 'port ' + port}` }); }
-    catch (e: any) { log.error('companion API failed', e); emit({ type: 'toast', payload: `Companion API could not start on port ${r.port}: ${e.message}` }); }
-  } else if (!r.enabled && remote.running) { remote.stop(); pairQr = ''; log.info('companion API stopped'); }
+  const sig = JSON.stringify({ port: r.port, tls: r.tls !== false });
+  if (remote.running && (!r.enabled || sig !== remoteSig)) { remote.stop(); pairQr = ''; log.info('companion API stopped'); }
+  if (!r.enabled || remote.running) return;
+  remoteSig = sig;
+  let tls = null;
+  tlsError = '';
+  if (r.tls !== false) {
+    try { tls = await ensureTls(paths.config, { log: (m) => log.info(m) }); }
+    catch (e: any) { tlsError = String(e?.message ?? e); log.error('companion TLS unavailable — falling back to plain HTTP: ' + tlsError); emit({ type: 'toast', payload: 'Phone link encryption is unavailable (' + tlsError.slice(0, 80) + ') — using the unencrypted connection.' }); }
+  }
+  try {
+    const port = await remote.start(r.port, '0.0.0.0', tls);
+    log.info(`companion API listening on 0.0.0.0:${port}${remote.encrypted ? ` (HTTPS on ${remote.tlsPort}, certificate ${shortFingerprint(remote.fingerprint)})` : ' (plain HTTP)'}`);
+    refreshPairing(true).catch(() => {});
+    const addrs = lanAddresses().map((a) => remote.encrypted ? `https://${a}:${remote.tlsPort}` : `http://${a}:${port}`).join('  ');
+    agent.logEntry({ kind: 'system', text: `📱 Companion access on: ${addrs || 'port ' + port}${remote.encrypted ? ` · encrypted (certificate ${shortFingerprint(remote.fingerprint)})` : ' · NOT encrypted'}` });
+  } catch (e: any) { log.error('companion API failed', e); emit({ type: 'toast', payload: `Companion API could not start on port ${r.port}${r.tls !== false ? ` / ${r.port + 1}` : ''}: ${e.message}` }); }
+}
+
+/** Revoke one paired phone (or all with '*'): its token stops working immediately. */
+function revokeDevice(id: string) {
+  const r = loadSettings().remote;
+  const gone = (r.devices ?? []).filter((d) => id === '*' || d.id === id);
+  if (!gone.length) return 0;
+  updateSettings({ remote: { ...r, devices: (r.devices ?? []).filter((d) => !(id === '*' || d.id === id)) } });
+  for (const d of gone) log.info(`AUDIT remote: revoked device ${d.id} "${d.name}"`);
+  agent.logEntry({ kind: 'system', text: `📱 Revoked ${gone.length === 1 ? `"${gone[0].name}"` : `${gone.length} phones`} — ${gone.length === 1 ? 'it' : 'they'} can no longer connect until paired again.` });
+  return gone.length;
+}
+
+// ---------------------------------------------------------------- emergency stop
+/** Stop everything S.A.M.M.I. is doing on this PC right now: agent, approvals, automation processes, image jobs, speech. */
+function emergencyStop(source: string) {
+  const killed = haltProcesses(5000);
+  try { studioAbort?.abort('emergency stop'); } catch { /* ignore */ }
+  studioAbort = null;
+  agent.cancel('emergency stop');
+  ttsGen++; ttsChain = Promise.resolve();
+  rawEmit({ type: 'stop-speaking', payload: null });
+  log.warn(`AUDIT EMERGENCY STOP (${source}): agent cancelled, pending approvals denied, ${killed} tool process(es) killed, new commands blocked for 5 s`);
+  agent.logEntry({ kind: 'system', text: `🛑 Emergency stop — everything halted${killed ? ` (${killed} running command${killed === 1 ? '' : 's'} killed)` : ''}. Pending approvals were denied; nothing new runs for 5 seconds.` });
+  emit({ type: 'toast', payload: '🛑 Emergency stop — all automation halted' });
 }
 
 // ---------------------------------------------------------------- thermal guard + GPU preference
@@ -268,9 +317,12 @@ function publicSettings(): PublicSettings {
     mediaKeys: cloudKeys(),
     media: { engine: m.engine, localImage: m.localImage, comfyUrl: m.comfyUrl, a1111Url: m.a1111Url, cloudImage: m.cloudImage, cloudVideo: m.cloudVideo, negativePrompt: m.negativePrompt, style: m.style, width: m.width, height: m.height, videoSeconds: m.videoSeconds, localStatus: mediaStatus,
       autoStartLocal: m.autoStartLocal, freeOnline: m.freeOnline, localEngineDir: m.localEngineDir, defaultEngineDir: paths.engines, installing: engineInstalling,
-      quality: m.quality, aspect: m.aspect, mature: m.mature, matureConfirmedAt: m.matureConfirmedAt,
+      quality: m.quality, aspect: m.aspect, mature: m.mature, matureConfirmedAt: m.matureConfirmedAt, profile: m.profile ?? 'auto', installEngine: m.installEngine ?? 'comfyui', steps: m.steps,
       calibration: engineCal ? { gpu: engineCal.gpu, vramMB: engineCal.vramMB, ramGB: engineCal.ramGB, profile: engineCal.profile, checkpoint: engineCal.checkpoint, width: engineCal.width, height: engineCal.height, steps: engineCal.steps, flags: engineCal.flags } : null },
-    remote: { enabled: s.remote.enabled, port: s.remote.port, key: s.remote.key, allowApprovals: s.remote.allowApprovals, addresses: lanAddresses(), pin: remote.pin?.pin, pinExpiresAt: remote.pin?.expiresAt, qr: pairQr },
+    remote: { enabled: s.remote.enabled, port: s.remote.port, key: s.remote.key, allowApprovals: s.remote.allowApprovals, addresses: lanAddresses(), pin: remote.pin?.pin, pinExpiresAt: remote.pin?.expiresAt, qr: pairQr,
+      tls: s.remote.tls !== false, allowPlain: !!s.remote.allowPlain, encrypted: remote.encrypted, tlsPort: remote.tlsPort, fingerprint: remote.encrypted ? shortFingerprint(remote.fingerprint) : '', tlsError,
+      devices: (s.remote.devices ?? []).map((d) => ({ id: d.id, name: d.name, createdAt: d.createdAt, ip: d.ip, lastSeen: remote.lastSeen(d.id) || undefined })) },
+    estopHotkey: estopKey,
     userName: s.userName, addressAs: s.addressAs, location: s.location,
     firstRunDone: s.firstRunDone, packaged: PACKAGED, voiceInstalled: stt.installed(), mediaDir: paths.media,
   };
@@ -316,6 +368,9 @@ function registerHotkeys() {
   let ok = tryReg(s.hotkey, () => toggleWindow());
   if (!ok) { ok = tryReg('Control+Alt+Space', () => toggleWindow()); log.warn(`hotkey ${s.hotkey} unavailable (used by another app) → Ctrl+Alt+Space ${ok ? 'registered' : 'failed'}`); emit({ type: 'toast', payload: `${s.hotkey} is taken by another app — using Ctrl+Alt+Space` }); }
   tryReg('Alt+Shift+S', () => { toggleWindow(true); emit({ type: 'listen', payload: 'toggle' }); });
+  estopKey = ESTOP_KEYS.find((k) => tryReg(k, () => emergencyStop('hotkey ' + k))) ?? '';
+  if (estopKey) log.info(`emergency stop hotkey: ${estopKey}`);
+  else { log.warn('emergency stop hotkey unavailable (taken by another app) — use the tray menu or the Stop button'); emit({ type: 'toast', payload: 'Emergency-stop hotkey is taken by another app — use the tray menu Emergency stop.' }); }
 }
 
 function createTray() {
@@ -325,6 +380,7 @@ function createTray() {
   const menu = Menu.buildFromTemplate([
     { label: 'Show / Hide HUD   (Alt+Space)', click: () => toggleWindow() },
     { label: 'Talk now   (Alt+Shift+S)', click: () => { toggleWindow(true); emit({ type: 'listen', payload: 'toggle' }); } },
+    { label: '🛑 Emergency stop   (Ctrl+Alt+Shift+X)', click: () => emergencyStop('tray') },
     { type: 'separator' },
     { label: 'Open Memory Vault', click: () => shell.openPath(paths.vault) },
     { label: 'Open Logs', click: () => shell.openPath(paths.logs) },
@@ -361,6 +417,53 @@ async function calibrateEngine() {
   const hw = await detectHardware();
   engineCal = { ...hw, ...calibrate(hw) };
   log.info(`image engine calibration: ${hw.gpu} ${hw.vramMB} MB VRAM, ${hw.ramGB} GB RAM → ${engineCal.profile} (${engineCal.checkpoint}, ${engineCal.width}px, ${engineCal.steps} steps)`);
+}
+
+// ---------------------------------------------------------------- Studio panel (advanced image controls)
+const dataUrlBuf = (u: unknown): Buffer | undefined => {
+  const m = typeof u === 'string' ? u.match(/^data:image\/(png|jpe?g|webp);base64,([A-Za-z0-9+/=]+)$/) : null;
+  return m ? Buffer.from(m[2], 'base64') : undefined;
+};
+
+async function studioEnv(signal: AbortSignal): Promise<MediaEnv> {
+  const s = loadSettings();
+  return {
+    mode: s.networkMode, internet: s.networkMode === 'offline' ? false : await checkInternet(), signal, lang: s.language === 'bn' ? 'bn' : 'en',
+    note: (t) => emit({ type: 'studio', payload: { status: t } }),
+    freeGpu: async () => { const n = await ollama.unloadAll().catch(() => [] as string[]); if (n.length) { warmedModel = ''; emit({ type: 'studio', payload: { status: `Freed GPU memory (unloaded ${n.join(', ')}).` } }); } },
+  };
+}
+
+/** One Studio job: txt2img / img2img / inpaint / outpaint with the user's sampler, steps, CFG, seed and profile. */
+async function studioGenerate(q: any): Promise<{ ok: boolean; item?: MediaItem; message: string; refused?: boolean; quality?: unknown }> {
+  if (studioAbort) return { ok: false, message: 'A Studio picture is already being made — wait for it or press Cancel.' };
+  const ac = new AbortController();
+  studioAbort = ac;
+  const num = (v: unknown) => (v === '' || v == null || !Number.isFinite(Number(v)) ? undefined : Number(v));
+  const mode = ['txt2img', 'img2img', 'inpaint', 'outpaint'].includes(q?.mode) ? q.mode : 'txt2img';
+  const common = { negative_prompt: typeof q?.negative === 'string' && q.negative.trim() ? q.negative.slice(0, 1000) : undefined, sampler: q?.sampler || undefined, scheduler: q?.scheduler || undefined, steps: num(q?.steps), cfg: num(q?.cfg), seed: num(q?.seed), profile: q?.profile || undefined };
+  const prompt = String(q?.prompt ?? '').trim().slice(0, 2000);
+  try {
+    if (prompt.length < 2) return { ok: false, message: 'Describe the picture first.' };
+    const env = await studioEnv(ac.signal);
+    log.info(`studio ${mode}: ${prompt.slice(0, 120)}`);
+    if (mode === 'txt2img') {
+      const out = await generateImage({ prompt, ...common, aspect: q?.aspect || undefined, quality: q?.quality || undefined, engine: ['auto', 'local', 'cloud'].includes(q?.engine) ? q.engine : undefined }, env);
+      agent.logEntry({ kind: 'system', text: out.item.prompt, tool: 'Media Studio · Studio', media: out.item });
+      return { ok: true, item: out.item, quality: out.quality, message: `Done with the ${out.how}${out.quality.actual ? ` · ${out.quality.actual.width}×${out.quality.actual.height}` : ''}.` };
+    }
+    const data = dataUrlBuf(q?.data);
+    const file = typeof q?.file === 'string' && q.file ? q.file : undefined;
+    if (!data && !(file && resolveMediaFile(file))) return { ok: false, message: 'Pick a reference picture from the history or your PC first.' };
+    const out = await editImage({ mode, prompt, ...common, file: data ? undefined : file, data, mask: dataUrlBuf(q?.mask), pad: q?.pad, strength: num(q?.strength), quality: q?.quality || undefined }, env);
+    agent.logEntry({ kind: 'system', text: out.item.prompt, tool: 'Media Studio · Studio', media: out.item });
+    return { ok: true, item: out.item, quality: out.quality, message: `Done${out.quality.actual ? ` · ${out.quality.actual.width}×${out.quality.actual.height}` : ''}.` };
+  } catch (e: any) {
+    if (e instanceof MediaRefusal) { log.info(`studio refused (${e.reason})`); return { ok: false, refused: true, message: e.say }; }
+    if (ac.signal.aborted) return { ok: false, message: 'Cancelled.' };
+    log.warn('studio failed: ' + (e?.message ?? e));
+    return { ok: false, message: String(e?.message ?? e).slice(0, 300) };
+  } finally { if (studioAbort === ac) studioAbort = null; }
 }
 
 // ---------------------------------------------------------------- IPC
@@ -440,22 +543,33 @@ function registerIpc() {
     if (action === 'forget-all') { const r = forgetMemories('*'); log.info(`AUDIT memory: forgot ${r.removed.length} fact(s) from the HUD`); return { ok: true, message: r.removed.length ? `Forgot ${r.removed.length} fact(s) — a copy is in vault/${r.archive}` : 'Nothing was remembered yet' }; }
     return { ok: false, message: 'unknown action' };
   });
-  ipcMain.handle('install-image-engine', async (_e, dir?: string) => {
+  ipcMain.handle('install-image-engine', async (_e, dir?: string, engine?: string, acceptUnverified?: boolean) => {
     const script = path.join(paths.scripts, 'Setup-ImageEngine.ps1');
     if (!fs.existsSync(script)) return { ok: false, message: 'Setup-ImageEngine.ps1 not found.' };
     if (engineInstalling) return { ok: false, message: 'The image engine setup is already running.' };
+    const kind = engine === 'forge' ? 'forge' : 'comfyui';
+    // Forge's official package has no published checksum: only run it after the user accepted that in the HUD dialog
+    if (kind === 'forge' && !acceptUnverified) return { ok: false, message: 'Forge was not installed: its package has no published checksum and that was not accepted.' };
     const target = (dir && dir.trim()) || loadSettings().media.localEngineDir || paths.engines;
-    updateSettings({ media: { ...loadSettings().media, localEngineDir: target } });
+    updateSettings({ media: { ...loadSettings().media, localEngineDir: target, installEngine: kind } });
     engineInstalling = true; emit({ type: 'settings', payload: publicSettings() });
-    agent.logEntry({ kind: 'system', text: `🎨 Installing the local image engine (ComfyUI, calibrated for ${engineCal?.gpu ?? 'your GPU'}) into ${target} — about 4 GB; progress shows in the setup window.` });
-    const child = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, '-InstallDir', target, '-Yes'], { windowsHide: false, detached: false, stdio: 'ignore' });
+    const name = kind === 'forge' ? 'Stable Diffusion WebUI Forge' : 'ComfyUI';
+    agent.logEntry({ kind: 'system', text: `🎨 Installing the local image engine (${name}, calibrated for ${engineCal?.gpu ?? 'your GPU'}) into ${kind === 'forge' ? path.join(target, 'Forge') : target} — about 4 GB; progress shows in the setup window.` });
+    if (kind === 'forge') log.info('AUDIT image engine: user accepted installing the Forge package without a published checksum (size-checked, SHA-256 recorded)');
+    const args = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, '-InstallDir', target, '-Engine', kind, '-Yes', ...(kind === 'forge' ? ['-AcceptUnverifiedForge'] : [])];
+    const child = spawn('powershell.exe', args, { windowsHide: false, detached: false, stdio: 'ignore' });
     child.on('exit', async () => {
       engineInstalling = false; imageEngine.installs(true); mediaStatus = await localStatus().catch(() => mediaStatus);
       agent.logEntry({ kind: 'system', text: mediaStatus.installed ? '🎨 Local image engine installed and registered — it starts automatically when you ask for an image, and unloads from the GPU when idle.' : '🎨 The image engine setup closed before finishing — run it again any time from Settings → Media Studio.' });
       emit({ type: 'settings', payload: publicSettings() });
     });
-    return { ok: true, message: 'Image engine setup is running in its own window (about 4 GB download).' };
+    return { ok: true, message: `${name} setup is running in its own window (about 4 GB download).` };
   });
+  ipcMain.handle('revoke-device', async (_e, id: string) => { const n = revokeDevice(String(id ?? '')); const ps = publicSettings(); emit({ type: 'settings', payload: ps }); return { ok: n > 0, removed: n, settings: ps }; });
+  ipcMain.handle('emergency-stop', async () => { emergencyStop('HUD'); return true; });
+  ipcMain.handle('studio-history', async () => listMedia(80).filter((m) => m.kind === 'image'));
+  ipcMain.handle('studio-cancel', async () => { studioAbort?.abort('cancelled'); studioAbort = null; return true; });
+  ipcMain.handle('studio-generate', async (_e, q: any) => studioGenerate(q));
   ipcMain.on('hide', () => win?.hide());
   ipcMain.on('shutdown', () => shutdown('hud'));
   ipcMain.on('speaking-done', () => agent.speakingDone());
@@ -467,7 +581,13 @@ async function applySettingsPatch(patch: Partial<Settings>): Promise<PublicSetti
     'networkMode', 'thermalMode', 'ollamaKeepAlive', 'ollamaNumCtx', 'gpuUnloadTempC', 'media', 'remote', 'firstRunDone'];
   const clean: any = {};
   for (const k of allowed) if (k in patch) clean[k] = (patch as any)[k];
-  if (clean.remote) { delete clean.remote.key; clean.remote.port = Math.max(1024, Math.min(65535, Number(clean.remote.port ?? loadSettings().remote.port))); }
+  if (clean.remote) {
+    delete clean.remote.key; delete clean.remote.devices; // keys / paired devices change only through their own actions
+    clean.remote.port = Math.max(1024, Math.min(65534, Number(clean.remote.port ?? loadSettings().remote.port)));
+    for (const k of ['tls', 'allowPlain', 'allowApprovals', 'enabled']) if (k in clean.remote) clean.remote[k] = !!clean.remote[k];
+    if (clean.remote.allowPlain === true && !loadSettings().remote.allowPlain) log.info('AUDIT remote: unencrypted (legacy) phone connections ALLOWED by the user');
+    if (clean.remote.tls === false && loadSettings().remote.tls !== false) log.info('AUDIT remote: phone link encryption turned OFF by the user');
+  }
   if (clean.networkMode && !['offline', 'online', 'hybrid'].includes(clean.networkMode)) delete clean.networkMode;
   if (clean.thermalMode && !['cool', 'balanced', 'performance'].includes(clean.thermalMode)) delete clean.thermalMode;
   const before = loadSettings();
@@ -475,6 +595,8 @@ async function applySettingsPatch(patch: Partial<Settings>): Promise<PublicSetti
     const md = clean.media;
     if (md.quality && !['draft', 'standard', 'high', 'ultra'].includes(md.quality)) delete md.quality;
     if (md.aspect && !/^\d+(\.\d+)?:\d+(\.\d+)?$/.test(md.aspect)) delete md.aspect;
+    if (md.profile && !['auto', 'lowvram', 'balanced', 'quality'].includes(md.profile)) delete md.profile;
+    if (md.installEngine && !['comfyui', 'forge'].includes(md.installEngine)) delete md.installEngine;
     // mature mode: only via the HUD's explicit 18+ confirmation, always audit-logged
     if (md.mature === true && !before.media.mature) {
       if (!md.matureConfirmedAt) delete md.mature;
@@ -580,6 +702,8 @@ app.whenReady().then(async () => {
   saveProfileNote();
   imageEngine.log = (m) => log.info(m);
   imageEngine.extraDirs = () => [loadSettings().media.localEngineDir];
+  imageEngine.prefer = () => loadSettings().media.localImage;
+  imageEngine.extraArgs = (e) => profileFlags(loadSettings().media.profile, e.kind, e.args);
   // Allow mic / camera / screen for our own HUD only
   session.defaultSession.setPermissionRequestHandler((wc, perm, cb) => cb(wc.getURL().startsWith('file:') && ['media', 'display-capture', 'notifications', 'clipboard-read'].includes(perm)));
   session.defaultSession.setPermissionCheckHandler((wc, perm) => !!wc?.getURL().startsWith('file:') && ['media', 'display-capture', 'notifications', 'clipboard-read'].includes(perm));

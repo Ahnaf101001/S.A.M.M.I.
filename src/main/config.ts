@@ -42,8 +42,19 @@ export interface Settings {
   gpuUnloadTempC: number;    // unload local models from VRAM above this GPU temperature
   telemetryIntervalMs: number;
   media: MediaSettings;
-  remote: { enabled: boolean; port: number; key: string; allowApprovals: boolean };
+  remote: RemoteSettings;
   firstRunDone: boolean;
+}
+
+/** A phone paired with a one-time PIN. Only a SHA-256 of its token is stored; revoking deletes it. */
+export interface PairedDevice { id: string; name: string; tokenHash: string; createdAt: string; ip: string }
+export interface RemoteSettings {
+  enabled: boolean; port: number; key: string; allowApprovals: boolean;
+  /** Encrypted companion API (self-signed certificate pinned by the app) on port + 1. */
+  tls: boolean;
+  /** Also accept the old unencrypted API (app 1.3.1 and earlier) on the plain port. Off by default. */
+  allowPlain: boolean;
+  devices: PairedDevice[];
 }
 
 export type TtsEngine = 'auto' | 'kokoro' | 'edge' | 'openai' | 'elevenlabs' | 'system';
@@ -96,6 +107,10 @@ export interface MediaSettings {
   mature: boolean;
   /** ISO time the user confirmed they are 18+ when turning mature mode on. */
   matureConfirmedAt: string;
+  /** Manual generation profile: auto (calibration) · lowvram · balanced · quality. */
+  profile: 'auto' | 'lowvram' | 'balanced' | 'quality';
+  /** Engine the installer / Settings button sets up: ComfyUI (recommended on 4 GB cards) or Stable Diffusion WebUI Forge. */
+  installEngine: 'comfyui' | 'forge';
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -139,9 +154,9 @@ export const DEFAULT_SETTINGS: Settings = {
     negativePrompt: 'blurry, low quality, distorted, watermark, text artifacts',
     style: '', width: 1024, height: 1024, steps: 25, videoSeconds: 5,
     autoStartLocal: true, freeOnline: true, localEngineDir: '',
-    quality: 'standard', aspect: '1:1', mature: false, matureConfirmedAt: '',
+    quality: 'standard', aspect: '1:1', mature: false, matureConfirmedAt: '', profile: 'auto', installEngine: 'comfyui',
   },
-  remote: { enabled: false, port: 47825, key: '', allowApprovals: true },
+  remote: { enabled: false, port: 47825, key: '', allowApprovals: true, tls: true, allowPlain: false, devices: [] },
   firstRunDone: false,
   safeApps: ['notepad', 'calc', 'calculator', 'explorer', 'chrome', 'msedge', 'edge', 'firefox', 'code', 'vscode', 'spotify', 'paint', 'mspaint', 'terminal', 'wt', 'cmd', 'powershell', 'taskmgr', 'settings', 'snippingtool', 'obsidian', 'discord', 'slack', 'teams', 'word', 'excel', 'powerpoint', 'outlook', 'vlc', 'steam'],
 };

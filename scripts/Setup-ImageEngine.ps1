@@ -2,9 +2,12 @@
 .SYNOPSIS
   S.A.M.M.I. Local Image Engine Setup & Auto-Calibration.
   Detects GPU VRAM + system RAM, picks safe launch flags (--lowvram, --fp16-vae, resolution, steps),
-  installs a portable ComfyUI and a compact fast checkpoint, and registers it with S.A.M.M.I. through
-  <InstallDir>\sammi-engine.json (S.A.M.M.I. auto-starts it on demand and unloads it when idle).
-.PARAMETER InstallDir     Where to install (default: <S.A.M.M.I. folder>\..\Engines\ImageGen).
+  installs a portable ComfyUI (default) or Stable Diffusion WebUI Forge and a compact fast checkpoint, and registers
+  it with S.A.M.M.I. through sammi-engine.json (S.A.M.M.I. auto-starts it on demand and unloads it when idle).
+.PARAMETER InstallDir     Where to install (default: <S.A.M.M.I. folder>\..\Engines\ImageGen). Forge goes into <InstallDir>\Forge.
+.PARAMETER Engine         comfyui (default; most robust on 4-8 GB cards) | forge (Stable Diffusion WebUI Forge one-click package, NVIDIA only).
+.PARAMETER AcceptUnverifiedForge  Forge's official package has no published SHA-256. Without this switch the script stops
+                          before downloading it; with it, the exact byte size is checked and the computed SHA-256 is recorded.
 .PARAMETER Model          auto | sd15 | sdxl  (auto = by VRAM: <8 GB -> DreamShaper 8 (SD1.5), >=8 GB -> DreamShaper XL Turbo).
 .PARAMETER CalibrateOnly  Only detect hardware and print / write the calibration (no downloads).
 .PARAMETER Json           Print the calibration as JSON (for S.A.M.M.I.).
@@ -14,6 +17,8 @@
 param(
   [string]$InstallDir = '',
   [ValidateSet('auto', 'sd15', 'sdxl')][string]$Model = 'auto',
+  [ValidateSet('comfyui', 'forge')][string]$Engine = 'comfyui',
+  [switch]$AcceptUnverifiedForge,
   [switch]$CalibrateOnly,
   [switch]$Json,
   [switch]$SkipVerify,
@@ -38,6 +43,8 @@ if (-not $InstallDir) {
   else { $InstallDir = Join-Path (Split-Path $appRoot -Parent) 'Engines\ImageGen' }
 }
 $InstallDir = [IO.Path]::GetFullPath($InstallDir)
+# Forge lives in its own sub-folder so a ComfyUI install (and its sammi-engine.json) can stay side by side
+if ($Engine -eq 'forge' -and (Split-Path $InstallDir -Leaf) -ne 'Forge') { $InstallDir = Join-Path $InstallDir 'Forge' }
 
 # ------------------------------------------------------------------ 1. hardware detection
 Step 'Detecting your hardware'
@@ -114,9 +121,31 @@ if ($useModel -eq 'sdxl') {
   if ($prof -eq 'cpu') { $steps = 12 }
   if ($prof -in 'high', 'normal') { $width = 768; $height = 768; $steps = 24 }
 }
+# Forge launch flags (its own memory manager; the one-click package is CUDA-only)
+$forgeFlags = @('--api', '--port', '7860', '--skip-version-check')
+switch ($prof) {
+  'lowvram' { $forgeFlags += @('--always-offload-from-vram') }
+  'novram'  { $forgeFlags += @('--always-no-vram') }
+  'cpu'     { $forgeFlags += @('--always-cpu', '--skip-torch-cuda-test') }
+}
 $idle = switch ($prof) { 'high' { 15 } 'normal' { 10 } 'lowvram' { 3 } 'novram' { 2 } default { 5 } }
 $build = switch ($vendor) { 'amd' { 'ComfyUI_windows_portable_amd.7z' } 'intel' { 'ComfyUI_windows_portable_intel.7z' } default { 'ComfyUI_windows_portable_nvidia.7z' } }
 
+$forgeAsset = 'webui_forge_cu121_torch231.7z'
+$forgeSize = [int64]1870203670     # official release asset size (GitHub release "latest", Feb 2024) - used if the API is unreachable
+if ($Engine -eq 'forge') {
+  $root = Join-Path $InstallDir ($forgeAsset -replace '\.7z$', '')
+  $cal = [ordered]@{
+    kind = 'forge'; version = 1; profile = $prof; gpu = $gpuName; vendor = $vendor; vramMB = $vramMB; ramGB = $ramGB
+    root = $root; python = (Join-Path $root 'system\python\python.exe'); main = (Join-Path $root 'webui\launch.py'); cwd = (Join-Path $root 'webui')
+    args = $forgeFlags; url = 'http://127.0.0.1:7860'; checkpoint = $ckpt; model = $useModel
+    width = $width; height = $height; steps = $steps; cfg = $cfg; sampler = $sampler; scheduler = $scheduler
+    idleUnloadMin = $idle; stopAfterIdleMin = 20; build = $forgeAsset
+    upscaler = 'R-ESRGAN 4x+'
+    os = $osName; cpu = $cpuName; cudaDriver = $cuda
+    installedAt = (Get-Date).ToString('s')
+  }
+} else {
 $root = Join-Path $InstallDir 'ComfyUI_windows_portable'
 $cal = [ordered]@{
   kind = 'comfyui'; version = 1; profile = $prof; gpu = $gpuName; vendor = $vendor; vramMB = $vramMB; ramGB = $ramGB
@@ -128,12 +157,17 @@ $cal = [ordered]@{
   os = $osName; cpu = $cpuName; cudaDriver = $cuda
   installedAt = (Get-Date).ToString('s')
 }
+}
 # Why ComfyUI: on <= 8 GB cards its memory manager (lowvram offloading, tiled VAE / upscaling) is the most robust,
 # and one portable folder needs no system Python. Forge / Automatic1111 are detected and used if already installed.
 $why = switch ($prof) { 'cpu' { 'no supported GPU - ComfyUI runs on the CPU (slow, but it works)' } 'novram' { 'very little VRAM - ComfyUI can run fully offloaded' } 'lowvram' { 'about 4-6 GB VRAM - ComfyUI offloads layers instead of crashing' } default { 'plenty of VRAM - ComfyUI with SDXL for native 1024 px' } }
 Info ("Recommended engine: ComfyUI portable ({0})" -f $why)
+if ($Engine -eq 'forge') {
+  Info 'Selected engine: Stable Diffusion WebUI Forge (one-click package)'
+  if ($vendor -ne 'nvidia' -and -not $CalibrateOnly) { Warn 'The Forge one-click package needs an NVIDIA GPU. Use the ComfyUI engine on this PC.'; Done 5 }
+}
 Info ("Profile: {0}   Model: {1} ({2} GB)   {3}x{4}, {5} steps, cfg {6}" -f $prof, $ckpt, $ckptGB, $width, $height, $steps, $cfg)
-Info ("Flags  : {0}" -f ($flags -join ' '))
+Info ("Flags  : {0}" -f ($cal.args -join ' '))
 Info ("Unload from VRAM after {0} min idle; stop the engine after 20 min idle and when S.A.M.M.I. exits." -f $idle)
 
 if ($CalibrateOnly) {
@@ -141,16 +175,33 @@ if ($CalibrateOnly) {
   exit 0
 }
 
-# ------------------------------------------------------------------ 3. install ComfyUI portable
+# ------------------------------------------------------------------ 3. install the engine
 $needGB = 6 + $ckptGB
 if ($freeGB -gt 0 -and $freeGB -lt $needGB) { Warn ("Only {0} GB free on that drive - about {1} GB is needed. Choose another folder with -InstallDir." -f $freeGB, $needGB); Done 2 }
-# large downloads only with consent: ComfyUI (~2 GB download, ~6 GB unpacked) + model + 64 MB upscaler
-$haveComfy = Test-Path $cal.main
-$dlGB = $(if ($haveComfy) { 0 } else { 2.0 }) + $ckptGB + 0.07
+$haveEngine = (Test-Path $cal.main) -and (Test-Path $cal.python)
+# Forge: the official package has no published checksum - stop before downloading unless the user accepted that
+$forgeMeta = $null; $forgeDigest = ''
+if ($Engine -eq 'forge' -and -not $haveEngine) {
+  try {
+    $rel = Invoke-RestMethod 'https://api.github.com/repos/lllyasviel/stable-diffusion-webui-forge/releases/tags/latest' -Headers @{ 'User-Agent' = 'SAMMI-Setup' } -TimeoutSec 30
+    $forgeMeta = $rel.assets | Where-Object { $_.name -eq $forgeAsset } | Select-Object -First 1
+    if ($forgeMeta) { $forgeSize = [int64]$forgeMeta.size }
+  } catch { Warn 'GitHub API unavailable - using the known asset size.' }
+  if ($forgeMeta -and "$($forgeMeta.digest)" -match '^sha256:([0-9a-f]{64})$') { $forgeDigest = $Matches[1] }
+  if (-not $forgeDigest -and -not $AcceptUnverifiedForge) {
+    Warn 'The official Forge package has no published SHA-256 checksum, so it cannot be verified.'
+    Warn 'Nothing was downloaded. To continue anyway (exact size checked, computed SHA-256 recorded), run again with -AcceptUnverifiedForge, or choose the ComfyUI engine (checksum-verified).'
+    Done 6
+  }
+}
+# large downloads only with consent
+$engineDlGB = $(if ($haveEngine) { 0 } elseif ($Engine -eq 'forge') { [math]::Round($forgeSize / 1GB, 1) } else { 2.0 })
+$dlGB = $engineDlGB + $ckptGB + 0.07
 if (-not $Yes) {
   if ($Json -or -not [Environment]::UserInteractive) { Warn 'Run again with -Yes to confirm the download.'; Done 3 }
+  $engName = $(if ($Engine -eq 'forge') { 'Forge one-click package' } else { 'ComfyUI portable' })
   Write-Host ("`n    About to download ~{0:N1} GB into {1}" -f $dlGB, $InstallDir) -ForegroundColor White
-  Write-Host ("      ComfyUI portable{0}, {1} ({2} GB), Real-ESRGAN x4 upscaler (64 MB)" -f $(if ($haveComfy) { ' (already installed)' } else { ' (~2 GB)' }), $ckpt, $ckptGB) -ForegroundColor Gray
+  Write-Host ("      {0}{1}, {2} ({3} GB), Real-ESRGAN x4 upscaler (64 MB)" -f $engName, $(if ($haveEngine) { ' (already installed)' } else { " (~$engineDlGB GB)" }), $ckpt, $ckptGB) -ForegroundColor Gray
   $ans = Read-Host '    Continue? [Y/n]'
   if ($ans -and $ans -notmatch '^(y|yes)$') { Warn 'Cancelled - nothing was downloaded.'; Done 4 }
 }
@@ -162,8 +213,48 @@ function Fetch($url, $out) {
   if (Test-Path $curl) { & $curl -L --fail --retry 5 --retry-delay 3 -C - -o $out $url; if ($LASTEXITCODE -ne 0) { throw "download failed ($LASTEXITCODE): $url" } }
   else { Invoke-WebRequest -Uri $url -OutFile $out -UseBasicParsing }
 }
+# 7z archives: Windows 11's built-in tar (libarchive) first - no extra download; the 7-Zip console extractor only as a fallback
+function Expand-7z($archive, $dest) {
+  $tar = "$env:SystemRoot\System32\tar.exe"
+  if (Test-Path $tar) {
+    & $tar -xf $archive -C $dest
+    if ($LASTEXITCODE -eq 0) { return }
+    Warn "Windows tar could not unpack the archive ($LASTEXITCODE) - falling back to 7-Zip."
+  }
+  $7z = Join-Path $dl '7zr.exe'
+  if (-not (Test-Path $7z)) { Fetch 'https://www.7-zip.org/a/7zr.exe' $7z }
+  & $7z x $archive "-o$dest" -y -bso0 -bsp1
+  if ($LASTEXITCODE -ne 0) { throw "extraction failed ($LASTEXITCODE)" }
+}
+function Test-Sha($file, $want, $label) {
+  Info "Verifying $label SHA-256..."
+  $got = (Get-FileHash $file -Algorithm SHA256).Hash.ToLower()
+  if ($got -ne $want) { Remove-Item $file -Force; throw "$label checksum mismatch (got $got, expected $want) - the corrupt file was deleted; run setup again" }
+  Ok "$label checksum verified"
+}
 
-if (Test-Path $cal.main) { Ok "ComfyUI already installed in $root" }
+if ($haveEngine) { Ok ("{0} already installed in {1}" -f $(if ($Engine -eq 'forge') { 'Forge' } else { 'ComfyUI' }), $root) }
+elseif ($Engine -eq 'forge') {
+  Step ("Downloading Forge ({0}, ~{1} GB)" -f $forgeAsset, [math]::Round($forgeSize / 1GB, 1))
+  $url = $(if ($forgeMeta) { $forgeMeta.browser_download_url } else { "https://github.com/lllyasviel/stable-diffusion-webui-forge/releases/download/latest/$forgeAsset" })
+  if ($url -notmatch '^https://github\.com/lllyasviel/stable-diffusion-webui-forge/releases/download/') { throw "unexpected download location: $url" }
+  $archive = Join-Path $dl $forgeAsset
+  Fetch $url $archive
+  $len = (Get-Item $archive).Length
+  if ($len -ne $forgeSize) { Remove-Item $archive -Force; throw "Forge package size mismatch ($len bytes, expected $forgeSize) - the file was deleted; run setup again" }
+  Ok "Size matches the official release ($len bytes)"
+  if ($forgeDigest) { Test-Sha $archive $forgeDigest 'Forge package' }
+  else { $cal.packageSha256 = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower(); Warn ("No published checksum - recorded SHA-256 {0} in sammi-engine.json (accepted with -AcceptUnverifiedForge)." -f $cal.packageSha256) }
+  Step 'Extracting (this takes a few minutes)'
+  Expand-7z $archive $InstallDir
+  if (-not (Test-Path $cal.main)) {
+    $found = Get-ChildItem $InstallDir -Directory | Where-Object { Test-Path (Join-Path $_.FullName 'webui\launch.py') } | Select-Object -First 1
+    if ($found) { $root = $found.FullName; $cal.root = $root; $cal.python = Join-Path $root 'system\python\python.exe'; $cal.main = Join-Path $root 'webui\launch.py'; $cal.cwd = Join-Path $root 'webui' }
+    else { throw 'Forge webui\launch.py not found after extraction' }
+  }
+  Remove-Item $archive -Force -ErrorAction SilentlyContinue
+  Ok "Forge installed in $root"
+}
 else {
   Step "Downloading ComfyUI portable ($build)"
   $asset = $null
@@ -171,15 +262,15 @@ else {
     $rel = Invoke-RestMethod 'https://api.github.com/repos/comfyanonymous/ComfyUI/releases/latest' -Headers @{ 'User-Agent' = 'SAMMI-Setup' } -TimeoutSec 30
     $asset = $rel.assets | Where-Object { $_.name -eq $build } | Select-Object -First 1
     Info ("ComfyUI {0}" -f $rel.tag_name)
-  } catch { Warn 'GitHub API unavailable - using the direct latest-release link.' }
+  } catch { Warn 'GitHub API unavailable - using the direct latest-release link (its checksum cannot be fetched).' }
   $url = if ($asset) { $asset.browser_download_url } else { "https://github.com/comfyanonymous/ComfyUI/releases/latest/download/$build" }
   $archive = Join-Path $dl $build
   Fetch $url $archive
+  # GitHub publishes a SHA-256 for current ComfyUI release assets
+  if ($asset -and "$($asset.digest)" -match '^sha256:([0-9a-f]{64})$') { Test-Sha $archive $Matches[1] 'ComfyUI package' }
+  else { Warn 'No published checksum for this ComfyUI package - skipped.' }
   Step 'Extracting (this takes a few minutes)'
-  $7z = Join-Path $dl '7zr.exe'
-  if (-not (Test-Path $7z)) { Fetch 'https://www.7-zip.org/a/7zr.exe' $7z }
-  & $7z x $archive "-o$InstallDir" -y -bso0 -bsp1
-  if ($LASTEXITCODE -ne 0) { throw "extraction failed ($LASTEXITCODE)" }
+  Expand-7z $archive $InstallDir
   if (-not (Test-Path $cal.main)) {
     $found = Get-ChildItem $InstallDir -Directory | Where-Object { Test-Path (Join-Path $_.FullName 'ComfyUI\main.py') } | Select-Object -First 1
     if ($found) { $root = $found.FullName; $cal.root = $root; $cal.python = Join-Path $root 'python_embeded\python.exe'; $cal.main = Join-Path $root 'ComfyUI\main.py' }
@@ -190,7 +281,7 @@ else {
 }
 
 # ------------------------------------------------------------------ 4. checkpoint
-$ckptDir = Join-Path $root 'ComfyUI\models\checkpoints'
+$ckptDir = $(if ($Engine -eq 'forge') { Join-Path $root 'webui\models\Stable-diffusion' } else { Join-Path $root 'ComfyUI\models\checkpoints' })
 New-Item -ItemType Directory -Force -Path $ckptDir | Out-Null
 $ckptPath = Join-Path $ckptDir $ckpt
 if ((Test-Path $ckptPath) -and ((Get-Item $ckptPath).Length -gt 1GB)) { Ok "Checkpoint already present: $ckpt" }
@@ -213,7 +304,7 @@ try {
 } catch { if ("$_" -match 'mismatch') { throw } else { Warn "Could not fetch the published checksum ($_) - skipped." } }
 
 # ------------------------------------------------------------------ 4b. AI upscaler (High 2K / Ultra 4K output)
-$upDir = Join-Path $root 'ComfyUI\models\upscale_models'
+$upDir = $(if ($Engine -eq 'forge') { Join-Path $root 'webui\models\RealESRGAN' } else { Join-Path $root 'ComfyUI\models\upscale_models' })
 New-Item -ItemType Directory -Force -Path $upDir | Out-Null
 $upPath = Join-Path $upDir 'RealESRGAN_x4plus.pth'
 $upSha = '4fa0d38905f75ac06eb49a7951b426670021be3018265fd191d2125df9d682f1'   # official v0.1.0 release asset
@@ -231,7 +322,35 @@ $manifest = Join-Path $InstallDir 'sammi-engine.json'
 Ok "Registered with S.A.M.M.I.: $manifest"
 
 # ------------------------------------------------------------------ 6. verify
-if (-not $SkipVerify) {
+if (-not $SkipVerify -and $Engine -eq 'forge') {
+  Step 'Verifying (starting Forge once - the first start installs its Python packages and can take 5-15 minutes)'
+  $log = Join-Path $InstallDir 'verify.log'
+  $env:PATH = (@((Join-Path $cal.root 'system\git\bin'), (Join-Path $cal.root 'system\python'), (Join-Path $cal.root 'system\python\Scripts')) -join ';') + ';' + $env:PATH
+  $env:COMMANDLINE_ARGS = ($cal.args -join ' ')
+  $p = Start-Process -FilePath $cal.python -ArgumentList (@("`"$($cal.main)`"") + $cal.args) -WorkingDirectory $cal.cwd -WindowStyle Hidden -PassThru -RedirectStandardError $log
+  $okUp = $false
+  for ($i = 0; $i -lt 600; $i++) {
+    Start-Sleep 2
+    try { $null = Invoke-RestMethod 'http://127.0.0.1:7860/sdapi/v1/options' -TimeoutSec 2; $okUp = $true; break } catch {}
+    if ($p.HasExited) { break }
+  }
+  if ($okUp) {
+    Ok 'Forge is up'
+    Info ("Rendering a test image ({0}x{1}, 8 steps)..." -f $width, $height)
+    try {
+      $t0 = Get-Date
+      $body = @{ prompt = 'a lighthouse on a cliff at sunset, detailed'; negative_prompt = 'blurry'; steps = 8; width = $width; height = $height; cfg_scale = $cfg; sampler_name = 'Euler a'; seed = 1 } | ConvertTo-Json
+      $r = Invoke-RestMethod 'http://127.0.0.1:7860/sdapi/v1/txt2img' -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 600
+      if ($r.images -and $r.images[0]) {
+        Ok ("Test image rendered in {0:N0} s" -f ((Get-Date) - $t0).TotalSeconds)
+        $cal.testImageSeconds = [math]::Round(((Get-Date) - $t0).TotalSeconds)
+        [IO.File]::WriteAllText($manifest, ($cal | ConvertTo-Json -Depth 5), (New-Object Text.UTF8Encoding $false))
+      } else { Warn 'The test render returned no image - see the Forge log.' }
+    } catch { Warn "Test render failed: $_" }
+  } else { Warn "Forge did not answer in 20 minutes - see $log. S.A.M.M.I. will retry when you ask for an image." }
+  try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; & taskkill /T /F /PID $p.Id 2>$null | Out-Null } catch {}
+}
+if (-not $SkipVerify -and $Engine -eq 'comfyui') {
   Step 'Verifying (starting ComfyUI once)'
   $log = Join-Path $InstallDir 'verify.log'
   $p = Start-Process -FilePath $cal.python -ArgumentList (@('-s', "`"$($cal.main)`"") + $flags) -WorkingDirectory $root -WindowStyle Hidden -PassThru -RedirectStandardError $log

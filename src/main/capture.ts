@@ -76,6 +76,8 @@ export async function runCaptureDemo(win: BrowserWindow, emit: (e: HudEvent) => 
       await win.webContents.executeJavaScript(`(()=>{const k=document.getElementById('remote-key');if(k)k.textContent='Xy7k2Qp9LmA4';const a=document.getElementById('remote-addrs');if(a)a.innerHTML='<div>http://192.168.1.20:47825</div>';})()`);
       const qr = await QRCode.toDataURL('http://192.168.1.20:47825/pair?p=482913', { margin: 1, width: 220, color: { dark: '#031018', light: '#e0f7ff' } });
       await win.webContents.executeJavaScript(`(()=>{const c=document.getElementById('pair-card');if(c)c.classList.remove('hidden');const q=document.getElementById('remote-qr');if(q)q.src=${JSON.stringify(qr)};const p=document.getElementById('remote-pin');if(p)p.textContent='482 913';const e=document.getElementById('pin-expiry');if(e)e.textContent='· valid until 10:30';})()`);
+      // example (not real) encryption status and paired phone
+      await win.webContents.executeJavaScript(`(()=>{const t=document.getElementById('tls-status');if(t)t.innerHTML='<span class="text-emerald-300">● encrypted · HTTPS port 47826 · certificate E636 9CB5 200D CE9D</span>';const a=document.getElementById('remote-addrs');if(a)a.innerHTML='<div>https://192.168.1.20:47826 <span class="text-slate-500">(pair page: http://192.168.1.20:47825)</span></div>';const d=document.getElementById('remote-devices');if(d)d.innerHTML='<li class="flex items-center gap-2"><span class="text-cyan-100">📱 Pixel 8</span><span class="text-slate-500">paired today · 192.168.1.42 · last seen 10:21</span><button class="ghost-btn ml-auto text-rose-300">Revoke</button></li>';const c=document.getElementById('dev-count');if(c)c.textContent='1 paired';})()`);
       await wait(200);
     }
     await snap(`settings-${tab}`, '#settings-card');
@@ -92,6 +94,17 @@ export async function runCaptureDemo(win: BrowserWindow, emit: (e: HudEvent) => 
     await snap('media-card', '.log-item.media');
     await snap('hud-media');
   }
+
+  // Studio panel: advanced controls, then an edit mode with a reference picture from the history
+  emit({ type: 'demo', payload: { open: 'studio' } });
+  await wait(900);
+  await win.webContents.executeJavaScript(`(()=>{const v=(i,x)=>{const e=document.getElementById(i);if(e)e.value=x;};v('st-prompt','a lighthouse on a cliff at golden hour, cinematic, detailed');v('st-sampler','dpmpp_2m');v('st-scheduler','karras');v('st-steps','24');v('st-cfg','6.5');v('st-seed','421337');v('st-aspect','3:4');})()`);
+  await wait(300);
+  await snap('studio-panel', '#studio-card');
+  const hasRef = await win.webContents.executeJavaScript(`(()=>{const b=document.querySelector('#st-history [data-ref]');if(!b)return false;b.click();document.querySelector('#studio-modes [data-mode="outpaint"]').click();return true;})()`);
+  if (hasRef) { await wait(1200); await snap('studio-outpaint', '#studio-card'); }
+  emit({ type: 'demo', payload: { open: null } });
+  await wait(300);
 
   for (const page of [0, 1, 2]) {
     emit({ type: 'demo', payload: { open: 'wizard', page } });
