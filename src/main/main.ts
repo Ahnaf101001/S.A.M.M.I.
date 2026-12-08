@@ -1,5 +1,5 @@
-import { app, BrowserWindow, globalShortcut, ipcMain, Tray, Menu, nativeImage, screen, desktopCapturer, session, Notification, shell, protocol, net, dialog } from 'electron';
-import { addReference, getReference, purgeReferences, ReferenceError } from './references';
+import { app, BrowserWindow, globalShortcut, ipcMain, Tray, Menu, nativeImage, screen, desktopCapturer, session, Notification, shell, protocol, net } from 'electron';
+import { addReference, getReference, purgeReferences, ReferenceError, browseFolder, browseRoots } from './references';
 import { execFile, execFileSync, spawn, ChildProcess } from 'child_process';
 import { pathToFileURL } from 'url';
 import * as fs from 'fs';
@@ -13,7 +13,8 @@ import { PERF, ollamaPolicy, shouldUnload } from './thermal';
 import { resolveProvider, checkInternet, Availability } from './modes';
 import { RemoteServer, lanAddresses, RemoteDevice } from './remote';
 import { ensureTls, shortFingerprint, compactFingerprint } from './tls';
-import { listMedia, resolveMediaFile, cloudKeys, generateImage, editImage, MediaEnv, MediaRefusal } from './media';
+import { listMedia, resolveMediaFile, cloudKeys, generateImage, editImage, referenceImage, MediaEnv, MediaRefusal } from './media';
+import type { RefRole } from './media/cloud';
 import { localStatus, imageEngine } from './media';
 import { detectHardware, calibrate, Calibration, Hardware } from './media/engine';
 import { profileFlags } from './media/profile';
@@ -23,7 +24,7 @@ import { telemetry } from './telemetry';
 import { createRegistry } from './tools';
 import { ApprovalGate } from './approval';
 import { Agent } from './agent';
-import { scheduler } from './scheduler';
+import { scheduler, Scheduler } from './scheduler';
 import { initVault, writeNote, readNote, listMemories, forgetMemories, vaultRoot } from './vault';
 import { setEmbedder } from './tools/memory';
 import { stt } from './stt';
@@ -31,7 +32,10 @@ import { ollama, gemini, openai } from './providers';
 import { tts } from './tts';
 import { stripWakeWord } from './lang';
 import { mentionsName, wakeAck, addressTerms } from './persona';
-import { runPS, psq, haltProcesses } from './ps';
+import { runPS, runPSJson, psq, haltProcesses } from './ps';
+import { setExcludedPaths } from './exclusion';
+import { imageDims, type Quality } from './media/quality';
+import type { Aspect } from './media/common';
 import { runCaptureDemo } from './capture';
 import { configureMemDiag, diagnoseMemory, toastText, ramStats, latestReport, type MemReport } from './memdiag';
 
@@ -442,7 +446,7 @@ async function studioGenerate(q: any): Promise<{ ok: boolean; item?: MediaItem; 
   const ac = new AbortController();
   studioAbort = ac;
   const num = (v: unknown) => (v === '' || v == null || !Number.isFinite(Number(v)) ? undefined : Number(v));
-  const mode = ['txt2img', 'img2img', 'inpaint', 'outpaint'].includes(q?.mode) ? q.mode : 'txt2img';
+  const mode = ['txt2img', 'img2img', 'inpaint', 'outpaint', 'references'].includes(q?.mode) ? q.mode : 'txt2img';
   const common = { negative_prompt: typeof q?.negative === 'string' && q.negative.trim() ? q.negative.slice(0, 1000) : undefined, sampler: q?.sampler || undefined, scheduler: q?.scheduler || undefined, steps: num(q?.steps), cfg: num(q?.cfg), seed: num(q?.seed), profile: q?.profile || undefined };
   const prompt = String(q?.prompt ?? '').trim().slice(0, 2000);
   try {
@@ -454,8 +458,23 @@ async function studioGenerate(q: any): Promise<{ ok: boolean; item?: MediaItem; 
       agent.logEntry({ kind: 'system', text: out.item.prompt, tool: 'Media Studio · Studio', media: out.item });
       return { ok: true, item: out.item, quality: out.quality, message: `Done with the ${out.how}${out.quality.actual ? ` · ${out.quality.actual.width}×${out.quality.actual.height}` : ''}.` };
     }
+    if (mode === 'references') {
+      const ROLES = ['character', 'outfit', 'style', 'background', 'pose', 'composition', 'general'];
+      const list = Array.isArray(q?.refs) ? q.refs.slice(0, 4) : [];
+      const refs = list.map((r: any) => ({ buf: getReference(String(r?.ref ?? '')), role: (ROLES.includes(r?.role) ? r.role : 'general') as RefRole }));
+      if (!refs.length) return { ok: false, message: 'Add at least one reference picture.' };
+      if (refs.some((r: { buf: Buffer | null }) => !r.buf)) return { ok: false, message: 'A reference picture has expired. Add it again.' };
+      if (q?.cloudConsent !== true) return { ok: false, message: 'Tick "Send these pictures" to allow this request to upload them.' };
+      const provider = q?.provider === 'gemini' ? 'gemini' : 'openai';
+      log.info(`studio references: ${refs.length} picture(s) → ${provider} (user consent for this request)`);
+      const out = await referenceImage({ prompt, negative_prompt: common.negative_prompt, aspect: q?.aspect || undefined, quality: q?.quality || undefined, provider, refs: refs as { buf: Buffer; role: RefRole }[], cloudConsent: true }, env);
+      agent.logEntry({ kind: 'system', text: out.item.prompt, tool: 'Media Studio · References', media: out.item });
+      const qr = out.quality;
+      return { ok: true, item: out.item, quality: qr, message: `Done${qr.actual ? ` · ${qr.actual.width}×${qr.actual.height}` : ''}${qr.native && qr.actual && (qr.native.width !== qr.actual.width) ? ` (painted ${qr.native.width}×${qr.native.height}, ${qr.method === 'ai-upscale' ? 'AI-upscaled' : 'resampled'})` : ''}.` };
+    }
     const refId = typeof q?.ref === 'string' ? q.ref : '';
-    const data = refId ? getReference(refId) ?? undefined : dataUrlBuf(q?.data);
+    // Pictures from the PC arrive only as ids from the reference store (picked and checked in the main process); raw bytes are not accepted.
+    const data = refId ? getReference(refId) ?? undefined : undefined;
     if (refId && !data) return { ok: false, message: 'That reference picture has expired. Choose it again.' };
     const file = typeof q?.file === 'string' && q.file ? q.file : undefined;
     if (!data && !(file && resolveMediaFile(file))) return { ok: false, message: 'Pick a reference picture from the history or your PC first.' };
@@ -468,6 +487,194 @@ async function studioGenerate(q: any): Promise<{ ok: boolean; item?: MediaItem; 
     log.warn('studio failed: ' + (e?.message ?? e));
     return { ok: false, message: String(e?.message ?? e).slice(0, 300) };
   } finally { if (studioAbort === ac) studioAbort = null; }
+}
+
+// ---------------------------------------------------------------- RAM alert (watchdog)
+/**
+ * What happens when the scheduler raises a RAM alert: measure, optionally unload Sammy's own model (severe + idle only),
+ * show a clickable Windows toast that opens the Memory panel, and log the report. `synthetic` marks controlled test
+ * readings: the toast title says TEST so it can't be mistaken for a real alert.
+ */
+async function onRamAlert({ telemetry: t, level, synthetic = false }: { telemetry: any; level: string; synthetic?: boolean }) {
+  const s = loadSettings();
+  const who = s.addressAs.split(',').map((x) => x.trim()).find((x) => /^boss$/i.test(x)) ?? s.addressAs.split(',')[0]?.trim() ?? '';
+  let rep: MemReport | null = null;
+  try { rep = await diagnoseMemory(); } catch (e: any) { log.warn('memory diagnosis failed: ' + e.message); }
+  // Safe self-optimization only: at the severe level, while Sammy is idle, unload HER OWN local models. Other apps are never touched.
+  let auto = '';
+  let unloaded: string[] = [];
+  if (rep && level === 'severe' && s.watchdog.ramAutoOptimize && agent.state === 'idle' && rep.models.length) {
+    unloaded = await ollama.unloadAll().catch(() => [] as string[]);
+    if (unloaded.length) { warmedModel = ''; auto = ` I unloaded my own model (${unloaded.join(', ')}) to give you room. It reloads when you next ask me something.`; }
+  }
+  const head = synthetic ? `TEST reading ${t.ram.percent}% (synthetic, real RAM ${rep?.ram.percent ?? '?'}%) · ` : '';
+  const body = head + (rep ? toastText(rep, who) + (auto ? ' Unloaded my local model.' : '') : `RAM usage is ${t.ram.percent}% (${t.ram.usedGB}/${t.ram.totalGB} GB). Ask me "what is eating my RAM?"`);
+  const title = (synthetic ? 'TEST · ' : '') + (level === 'severe' ? '⛔ S.A.M.M.I. watchdog — severe memory pressure' : '⚠ S.A.M.M.I. watchdog — critical memory usage');
+  const n = new Notification({ title, body, icon: iconPath() });
+  const shown = new Promise<boolean>((r) => { n.once('show', () => r(true)); setTimeout(() => r(false), 4000); });
+  n.on('click', () => { toggleWindow(true); if (rep) emit({ type: 'memory', payload: rep }); });
+  n.show();
+  agent.logEntry({ kind: 'system', text: (synthetic ? '🧪 TEST alert (synthetic reading) — ' : '⚠ ') + (rep ? rep.text : body) + auto });
+  return { level, unloaded, toastShown: await shown, title, measuredPercent: rep?.ram.percent ?? null };
+}
+
+// ---------------------------------------------------------------- live watchdog verification (capture mode only)
+/**
+ * Controlled, reversible test of the watchdog in the running app. Synthetic RAM readings (92 % and 96 %) go into
+ * real Scheduler instances, which use the same hysteresis and sustain rules as production. The alert handler, Windows
+ * toast, Ollama unload, Memory panel buttons and Resource Monitor are all real. Physical RAM is never filled.
+ * Only the Resource Monitor window this test opens itself is closed again. Result: logs\watchdog-verify.json.
+ */
+async function verifyWatchdogLive(): Promise<Record<string, unknown>> {
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const js = (c: string) => win!.webContents.executeJavaScript(c);
+  const names = async () => (await ollama.loaded()).map((m) => m.name);
+  const out: Record<string, any> = { at: new Date().toISOString(), method: 'Synthetic RAM readings fed to real Scheduler instances; the app, toast, Ollama and Windows are real. Physical RAM was not filled.' };
+  const model = loadSettings().models.ollama;
+  await ensureOllama(); // starts the installed Ollama the same way the packaged app does (stopped again on exit)
+  for (let i = 0; i < 40 && !(await ollama.available()); i++) await sleep(500);
+  out.ollamaAvailable = await ollama.available();
+  const base = await telemetry.snapshot();
+  const fake = (percent: number) => ({ ...base, ts: Date.now(), ram: { totalGB: base.ram.totalGB, usedGB: Math.round(base.ram.totalGB * percent) / 100, percent } });
+  const raise = async (percent: number) => {
+    const s = new Scheduler();
+    const t0 = Date.now();
+    const hit = new Promise<{ level: string }>((r) => s.once('ram-alert', (a: any) => r(a)));
+    let fired: { level: string } | null = null;
+    hit.then((a) => { fired = a; });
+    for (let i = 0; i < 20 && !fired; i++) { s.onTelemetry(fake(percent) as any); await sleep(1000); }
+    if (!fired) return { percent, fired: false };
+    const f = fired as { level: string };
+    const r = await onRamAlert({ telemetry: fake(percent), level: f.level, synthetic: true });
+    return { percent, fired: true, afterMs: Date.now() - t0, ...r };
+  };
+  try {
+    // 1) critical: alert and toast, no unload
+    const w1 = await ollama.warm(model);
+    out.critical = { modelLoadedBefore: w1.ok ? await names() : [], ...(await raise(92)), modelLoadedAfter: await names() };
+    // 2) severe while idle: alert, toast, and Sammy's own model unloaded
+    out.agentState = agent.state;
+    const w2 = await ollama.warm(model);
+    out.severe = { modelLoadedBefore: w2.ok ? await names() : [], ...(await raise(96)), modelLoadedAfter: await names() };
+    // 3) Optimize S.A.M.M.I. button in the Memory panel
+    const w3 = await ollama.warm(model);
+    const before3 = w3.ok ? await names() : [];
+    await js(`document.getElementById('ram-card').click()`);
+    for (let i = 0; i < 40; i++) { await sleep(250); if (await js(`document.querySelectorAll('#mem-rows tr').length`)) break; }
+    const t3 = Date.now();
+    await js(`document.getElementById('mem-optimize').click()`);
+    await sleep(300);
+    for (let i = 0; i < 60; i++) { await sleep(250); if (!(await js(`document.getElementById('mem-optimize').disabled`))) break; }
+    out.optimize = { modelLoadedBefore: before3, modelLoadedAfter: await names(), ms: Date.now() - t3, buttonLabel: await js(`document.getElementById('mem-optimize').textContent`), panelSummary: String(await js(`document.getElementById('mem-summary').innerText`)).replace(/\s+/g, ' ').slice(0, 300) };
+    // 4) Resource Monitor button
+    const pids = async () => { const r = await runPSJson<any>(`@(Get-Process perfmon,resmon -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id) | ConvertTo-Json -Compress`).catch(() => []); return (Array.isArray(r) ? r : r == null ? [] : [r]).map(Number); };
+    const pre = await pids();
+    await js(`document.getElementById('mem-resmon').click()`);
+    let opened: number[] = [];
+    for (let i = 0; i < 40 && !opened.length; i++) { await sleep(500); opened = (await pids()).filter((p) => !pre.includes(p)); }
+    out.resourceMonitor = { opened: opened.length > 0, newPids: opened, alreadyRunningBefore: pre };
+    if (opened.length) {
+      await sleep(2500);
+      await runPS(opened.map((p) => `$p=Get-Process -Id ${p} -ErrorAction SilentlyContinue; if ($p) { [void]$p.CloseMainWindow() }`).join('; '), 10000);
+      await sleep(3000);
+      out.resourceMonitor.closedByTest = (await pids()).filter((p) => opened.includes(p)).length === 0;
+    }
+    await js(`document.getElementById('mem-close').click()`);
+  } catch (e: any) { out.error = String(e?.message ?? e); }
+  const c = out.critical, s = out.severe, o = out.optimize, m = out.resourceMonitor;
+  out.pass = {
+    criticalAlert: !!c?.fired && c.level === 'critical' && c.toastShown === true && (c.unloaded ?? []).length === 0,
+    severeAlertAndAutoUnload: !!s?.fired && s.level === 'severe' && s.toastShown === true && (s.modelLoadedBefore ?? []).length > 0 && (s.modelLoadedAfter ?? []).length === 0,
+    optimizeButton: !!o && o.modelLoadedBefore.length > 0 && o.modelLoadedAfter.length === 0,
+    resourceMonitorButton: !!m?.opened,
+  };
+  try { fs.writeFileSync(path.join(ensureDir(paths.logs), 'watchdog-verify.json'), JSON.stringify(out, null, 2)); } catch { /* ignore */ }
+  return out;
+}
+
+// ---------------------------------------------------------------- live picker verification (capture mode only)
+/**
+ * Exercises the in-app reference picker in the running app: renderer UI → IPC → main-process checks. No native
+ * Windows dialog is opened. A temporary test folder holds an ordinary picture and a sub-folder that is added to the
+ * exclusion list for this run only (settings.json is not changed). Checks:
+ *  - the blocked sub-folder is not listed;
+ *  - browsing into it is refused;
+ *  - picking a file inside it is refused;
+ *  - the ordinary picture is accepted.
+ * The picker panel is opened through its real button. Only the test folder is listed. Result: logs\picker-verify.json.
+ */
+async function verifyPickerLive(): Promise<Record<string, unknown>> {
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const js = (c: string) => win!.webContents.executeJavaScript(c);
+  const dir = ensureDir(path.join(paths.run, 'picker-test'));
+  const blocked = ensureDir(path.join(dir, 'blocked-folder'));
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
+  const okFile = path.join(dir, 'ok-test.png'), badFile = path.join(blocked, 'blocked-test.png');
+  fs.writeFileSync(okFile, png); fs.writeFileSync(badFile, png);
+  const saved = loadSettings().privacy.excludedPaths;
+  setExcludedPaths([...saved, blocked]); // this run only
+  const out: Record<string, any> = { at: new Date().toISOString(), method: 'In-app picker driven in the running app (button click, then IPC browse and pick). No native dialog.' };
+  try {
+    // open the Studio and the picker through the real UI, pointed at the test folder
+    await js(`document.getElementById('btn-studio')?.click()`);
+    await sleep(800);
+    await js(`(async () => { const m = document.querySelector('#studio [data-mode="img2img"]'); if (m) m.click(); })()`);
+    await sleep(400);
+    out.pickerButtonPresent = await js(`!!document.getElementById('st-pick')`);
+    await js(`document.getElementById('st-pick')?.click()`);
+    await sleep(600);
+    out.pickerOpened = await js(`!document.getElementById('picker').classList.contains('hidden')`);
+    out.rootsShown = await js(`document.querySelectorAll('#pk-roots button').length`);
+    await js(`window.__pkGo && window.__pkGo(${JSON.stringify(dir)})`);
+    for (let i = 0; i < 20; i++) { await sleep(200); if (await js(`document.querySelectorAll('#pk-list [data-path]').length`)) break; }
+    const listed: string[] = await js(`[...document.querySelectorAll('#pk-list [data-path]')].map((e) => e.dataset.name)`);
+    out.listedInTestFolder = listed;
+    out.blockedFolderHidden = !listed.includes('blocked-folder') && listed.includes('ok-test.png');
+    const intoBlocked = await js(`window.sammi.refBrowse(${JSON.stringify(blocked)})`);
+    out.browseIntoBlocked = { ok: intoBlocked.ok, entries: intoBlocked.entries.length, message: intoBlocked.message };
+    const pickBad = await js(`window.sammi.refPick(${JSON.stringify(badFile)})`);
+    out.pickBlocked = { ok: pickBad.ok, reason: pickBad.reason, message: pickBad.message };
+    // pick the ordinary picture through the list item (real click)
+    await js(`document.querySelector('#pk-list [data-name="ok-test.png"]')?.click()`);
+    await sleep(800);
+    out.pickAllowed = { pickerClosed: await js(`document.getElementById('picker').classList.contains('hidden')`), referenceShown: await js(`!!document.getElementById('st-ref-img')?.getAttribute('src')?.startsWith('data:image/png')`) };
+    await js(`document.getElementById('btn-studio-close')?.click()`);
+  } catch (e: any) { out.error = String(e?.message ?? e); }
+  finally { setExcludedPaths(saved); fs.rmSync(dir, { recursive: true, force: true }); }
+  out.pass = {
+    excludedFolderNotListed: out.blockedFolderHidden === true,
+    browseIntoExcludedRefused: out.browseIntoBlocked?.ok === false && out.browseIntoBlocked?.entries === 0,
+    excludedFileRefused: out.pickBlocked?.ok === false && /exclusion list/.test(out.pickBlocked?.message ?? ''),
+    allowedFileAccepted: out.pickAllowed?.pickerClosed === true && out.pickAllowed?.referenceShown === true,
+  };
+  try { fs.writeFileSync(path.join(ensureDir(paths.logs), 'picker-verify.json'), JSON.stringify(out, null, 2)); } catch { /* ignore */ }
+  return out;
+}
+
+// ---------------------------------------------------------------- live image-resolution verification (capture mode only)
+/**
+ * Generates two pictures on the installed local engine (2K square and 4K 16:9). For each it records the requested
+ * size, the native size the model painted, the method (native / AI upscale / resampled) and the final size, read
+ * from the saved file's header. Only the local engine is used. Result: logs\image-verify.json.
+ */
+async function verifyImagesLive(): Promise<Record<string, unknown>> {
+  const out: Record<string, any> = { at: new Date().toISOString(), method: 'Real local-engine generations; final size read from the saved PNG header.' };
+  const ac = new AbortController();
+  const env = await studioEnv(ac.signal);
+  const runs: [string, Quality, Aspect][] = [['2K square', 'high', '1:1'], ['4K 16:9', 'ultra', '16:9']];
+  out.runs = [];
+  for (const [label, quality, aspect] of runs) {
+    const t0 = Date.now();
+    try {
+      const r = await generateImage({ prompt: 'a lighthouse on a rocky cliff at sunset, oil painting', quality, aspect, engine: 'local', seed: 1234 }, env);
+      const file = resolveMediaFile(r.item.file);
+      const dims = file ? imageDims(fs.readFileSync(file)) : null;
+      out.runs.push({ label, quality, aspect, seconds: Math.round((Date.now() - t0) / 1000), engine: r.item.engine, requested: r.quality.requested, native: r.quality.native ?? null, method: r.quality.method, reported: r.quality.actual, fileHeader: dims, shortfall: r.quality.shortfall ?? null, file: r.item.file });
+    } catch (e: any) { out.runs.push({ label, quality, aspect, error: String(e?.message ?? e).slice(0, 300) }); }
+  }
+  out.pass = Object.fromEntries(out.runs.map((r: any) => [r.label, !!r.fileHeader && !!r.requested && r.fileHeader.width === r.requested.width && r.fileHeader.height === r.requested.height]));
+  try { fs.writeFileSync(path.join(ensureDir(paths.logs), 'image-verify.json'), JSON.stringify(out, null, 2)); } catch { /* ignore */ }
+  return out;
 }
 
 // ---------------------------------------------------------------- IPC
@@ -584,18 +791,23 @@ function registerIpc() {
   ipcMain.handle('revoke-device', async (_e, id: string) => { const n = revokeDevice(String(id ?? '')); const ps = publicSettings(); emit({ type: 'settings', payload: ps }); return { ok: n > 0, removed: n, settings: ps }; });
   ipcMain.handle('emergency-stop', async () => { emergencyStop('HUD'); return true; });
   ipcMain.handle('studio-history', async () => listMedia(80).filter((m) => m.kind === 'image'));
-  // Reference pictures: the main process opens the picker and reads the file, so the privacy exclusion is enforced here.
-  ipcMain.handle('pick-reference', async () => {
+  // Reference pictures come from the in-app picker. Folder listings and file reads happen here, in the main process,
+  // through references.ts, which never lists, enters or reads an excluded folder. The native Windows dialog is not used:
+  // it can be navigated anywhere, including an excluded folder.
+  ipcMain.handle('ref-roots', async () => {
+    const disks = (await telemetry.snapshot().catch(() => null))?.disks.map((d) => d.mount + '\\') ?? [];
+    return browseRoots(require('os').homedir(), disks);
+  });
+  ipcMain.handle('ref-browse', async (_e, dir: string) => browseFolder(String(dir ?? '')));
+  ipcMain.handle('ref-pick', async (_e, file: string) => {
     try { purgeReferences(loadSettings().privacy.referenceRetentionHours); } catch { /* best effort */ }
-    const r = win ? await dialog.showOpenDialog(win, { title: 'Choose a reference picture', properties: ['openFile'], filters: [{ name: 'Pictures', extensions: ['png', 'jpg', 'jpeg', 'webp'] }] })
-      : await dialog.showOpenDialog({ title: 'Choose a reference picture', properties: ['openFile'], filters: [{ name: 'Pictures', extensions: ['png', 'jpg', 'jpeg', 'webp'] }] });
-    if (r.canceled || !r.filePaths[0]) return { ok: false, canceled: true, message: '' };
     try {
-      const s = addReference(r.filePaths[0]);
-      log.info(`reference picture stored: ${s.id} (${s.width}x${s.height}, ${s.bytes} bytes)`);
-      return { ok: true, ref: s.id, url: s.dataUrl, label: s.name, width: s.width, height: s.height, message: '' };
+      const st = addReference(String(file ?? ''));
+      log.info(`reference picture stored: ${st.id} (${st.width}x${st.height}, ${st.bytes} bytes)`);
+      return { ok: true, ref: st.id, url: st.dataUrl, label: st.name, width: st.width, height: st.height, message: '' };
     } catch (e: any) {
-      if (e instanceof ReferenceError) { log.info('reference refused: ' + e.message); return { ok: false, message: e.message }; }
+      // the reason category (name / short-name / link) is logged; the path never is
+      if (e instanceof ReferenceError) { log.info(`reference refused (${e.reason ?? 'check'}): ${e.message}`); return { ok: false, message: e.message, reason: e.reason }; }
       return { ok: false, message: String(e?.message ?? e).slice(0, 200) };
     }
   });
@@ -764,8 +976,12 @@ app.whenReady().then(async () => {
     await refreshModels().catch(() => {});
     await calibrateEngine().catch(() => {});
     await runCaptureDemo(win!, emit, () => ({ ...publicSettings(), sttOnline: stt.installed() }), path.join(paths.guide, 'images'), { media: listMedia().find((m) => m.kind === 'video') ?? listMedia()[0], snoozeState: () => scheduler.ramSnoozedUntil, verifyFile: path.join(paths.logs, 'capture-verify.json') });
+    if (process.argv.includes('--verify-picker')) { const v = await verifyPickerLive(); log.info('picker verify: ' + JSON.stringify(v.pass)); }
+    if (process.argv.includes('--verify-images')) { const v = await verifyImagesLive(); log.info('image verify: ' + JSON.stringify(v.pass)); }
+    if (process.argv.includes('--verify-watchdog')) { const v = await verifyWatchdogLive(); log.info('watchdog verify: ' + JSON.stringify(v.pass)); }
     shuttingDown = true;
     telemetry.stop();
+    if (ollamaChild?.pid) { try { await ollama.unloadAll(); execFileSync('taskkill', ['/T', '/F', '/PID', String(ollamaChild.pid)], { windowsHide: true, stdio: 'ignore', timeout: 5000 }); } catch { /* ignore */ } } // only an Ollama this run started
     app.exit(0);
     return;
   }
@@ -791,23 +1007,7 @@ app.whenReady().then(async () => {
     agent.logEntry({ kind: 'system', text: `⏰ Reminder: ${r.text}` });
     agent.say(`Reminder: ${r.text}`, 'en');
   });
-  scheduler.on('ram-alert', async ({ telemetry: t, level }: { telemetry: any; level: string }) => {
-    const s = loadSettings();
-    const who = s.addressAs.split(',').map((x) => x.trim()).find((x) => /^boss$/i.test(x)) ?? s.addressAs.split(',')[0]?.trim() ?? '';
-    let rep: MemReport | null = null;
-    try { rep = await diagnoseMemory(); } catch (e: any) { log.warn('memory diagnosis failed: ' + e.message); }
-    // Safe self-optimization only: at the severe level, while Sammy is idle, unload HER OWN local models. Other apps are never touched.
-    let auto = '';
-    if (rep && level === 'severe' && s.watchdog.ramAutoOptimize && agent.state === 'idle' && rep.models.length) {
-      const names = await ollama.unloadAll().catch(() => [] as string[]);
-      if (names.length) { warmedModel = ''; auto = ` I unloaded my own model (${names.join(', ')}) to give you room. It reloads when you next ask me something.`; }
-    }
-    const body = rep ? toastText(rep, who) + (auto ? ' Unloaded my local model.' : '') : `RAM usage is ${t.ram.percent}% (${t.ram.usedGB}/${t.ram.totalGB} GB). Ask me "what is eating my RAM?"`;
-    const n = new Notification({ title: level === 'severe' ? '⛔ S.A.M.M.I. watchdog — severe memory pressure' : '⚠ S.A.M.M.I. watchdog — critical memory usage', body, icon: iconPath() });
-    n.on('click', () => { toggleWindow(true); if (rep) emit({ type: 'memory', payload: rep }); });
-    n.show();
-    agent.logEntry({ kind: 'system', text: '⚠ ' + (rep ? rep.text : body) + auto });
-  });
+  scheduler.on('ram-alert', (a: { telemetry: any; level: string }) => { onRamAlert(a).catch((e) => log.warn('ram alert failed: ' + e?.message)); });
   scheduler.on('alert', (msg: string) => {
     new Notification({ title: '⚠ S.A.M.M.I. watchdog', body: msg, icon: iconPath() }).show();
     agent.logEntry({ kind: 'system', text: '⚠ ' + msg });

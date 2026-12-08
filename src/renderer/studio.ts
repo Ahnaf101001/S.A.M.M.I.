@@ -12,6 +12,8 @@ export function initStudio(d: Deps) {
   let mode: Mode = 'txt2img';
   let busy = false;
   let ref: { file?: string; refId?: string; url: string; w: number; h: number; label: string } | null = null;
+  const refs: { refId: string; url: string; label: string; role: string }[] = []; // References mode
+  let pkTarget: 'single' | 'multi' = 'single';
   let result: MediaItem | null = null;
   let showing: 'ref' | 'result' = 'ref';
   let erase = false;
@@ -24,9 +26,14 @@ export function initStudio(d: Deps) {
   function setMode(m: Mode) {
     mode = m;
     document.querySelectorAll<HTMLButtonElement>('#studio-modes button').forEach((b) => b.classList.toggle('active', b.dataset.mode === m));
-    const edit = m !== 'txt2img';
-    document.querySelectorAll<HTMLElement>('.st-t2i').forEach((e) => e.classList.toggle('hidden', edit));
+    const edit = m !== 'txt2img' && m !== 'references';
+    const cloudRefs = m === 'references';
+    document.querySelectorAll<HTMLElement>('.st-t2i').forEach((e) => e.classList.toggle('hidden', edit || (cloudRefs && !e.contains($('st-aspect')))));
     document.querySelector('.st-edit')!.classList.toggle('hidden', !edit);
+    document.querySelector('.st-refs')!.classList.toggle('hidden', !cloudRefs);
+    // local-engine controls don't apply to cloud reference generation: hide them rather than leave them inert
+    ['st-sampler', 'st-scheduler', 'st-steps', 'st-cfg', 'st-seed', 'st-profile'].forEach((id) => $(id).closest('label')?.classList.toggle('hidden', cloudRefs));
+    if (cloudRefs) renderRefs();
     document.querySelector('.st-inpaint')!.classList.toggle('hidden', m !== 'inpaint');
     document.querySelector('.st-outpaint')!.classList.toggle('hidden', m !== 'outpaint');
     document.querySelector('.st-strength')!.classList.toggle('hidden', m === 'outpaint');
@@ -34,7 +41,7 @@ export function initStudio(d: Deps) {
     if (m === 'inpaint' && Number(sv.value) < 0.6) sv.value = '0.85';
     if (m === 'img2img' && Number(sv.value) > 0.8) sv.value = '0.45';
     strengthLabel();
-    $('st-go').textContent = m === 'txt2img' ? 'Generate' : m === 'img2img' ? 'Re-paint' : m === 'inpaint' ? 'Inpaint' : 'Outpaint';
+    $('st-go').textContent = m === 'txt2img' ? 'Generate' : m === 'references' ? 'Generate from references' : m === 'img2img' ? 'Re-paint' : m === 'inpaint' ? 'Inpaint' : 'Outpaint';
     showing = edit && ref ? 'ref' : result ? 'result' : 'ref';
     layout();
   }
@@ -50,7 +57,7 @@ export function initStudio(d: Deps) {
     $('st-engine').textContent = `${local} · profile ${s.media.profile ?? 'auto'} · mature mode ${s.media.mature ? 'on (own pictures only)' : 'off'}`;
     const cal = s.media.calibration;
     $('st-steps-hint').textContent = cal ? `calibrated ${cal.steps}` : '';
-    $('st-local-note').textContent = mode === 'txt2img' ? 'Sampler, steps and CFG apply to local engines; cloud engines ignore them.' : 'Edits run on the local engine only — nothing is uploaded.';
+    $('st-local-note').textContent = mode === 'txt2img' ? 'Sampler, steps and CFG apply to local engines; cloud engines ignore them.' : mode === 'references' ? 'References are sent to the chosen provider only when you tick the box, for that one request.' : 'Edits run on the local engine only — nothing is uploaded.';
   }
 
   // ------------------------------------------------------------ stage layout
@@ -60,7 +67,7 @@ export function initStudio(d: Deps) {
   }
 
   function layout() {
-    const edit = mode !== 'txt2img';
+    const edit = mode !== 'txt2img' && mode !== 'references';
     const showRef = edit && !!ref && showing === 'ref';
     const showRes = !!result && (showing === 'result' || !edit);
     $('st-ref-wrap').classList.toggle('hidden', !showRef);
@@ -71,6 +78,7 @@ export function initStudio(d: Deps) {
     empty.classList.toggle('hidden', showRef || showRes);
     empty.innerHTML = edit
       ? 'Pick a reference picture: click <b>Use</b> under one in History, or <button id="st-pick" class="ghost-btn mt-2">Choose a file…</button><br><span class="text-slate-600">A picked file stays on this PC and is not added to the gallery.</span>'
+      : mode === 'references' ? 'Add reference pictures on the left and give each a role, e.g. picture 1 = character, picture 2 = outfit. The result appears here.'
       : 'Your picture appears here. History on the right keeps every picture with the settings it was made with.';
     $('st-pick')?.addEventListener('click', () => { void pickFile(); });
     if (!showRef || !ref) return;
@@ -137,12 +145,61 @@ export function initStudio(d: Deps) {
     img.src = r.url;
     if (mode === 'txt2img') setMode('img2img');
   }
-  // The main process opens the picker and reads the file, so the privacy exclusion list is enforced there, not here.
-  async function pickFile() {
-    const r = await d.bridge.pickReference().catch((e: any) => ({ ok: false, message: String(e?.message ?? e) } as { ok: boolean; message: string; canceled?: boolean; ref?: string; url?: string; label?: string; width?: number; height?: number }));
-    if (!r.ok) { if (!r.canceled && r.message) d.toast(r.message); return; }
+  // In-app picker: folders are listed by the main process, which never shows or enters an excluded folder,
+  // and the chosen file is checked and copied there. The native Windows dialog is not used.
+  const pk = { dir: '' };
+  async function pkGo(dir: string) {
+    const r = await d.bridge.refBrowse(dir).catch((e: any) => ({ ok: false, message: String(e?.message ?? e) } as any));
+    if (!r.ok) { d.toast(r.message ?? 'That folder could not be opened.'); return; }
+    pk.dir = r.dir;
+    $('pk-dir').textContent = r.dir + (r.truncated ? '  (first 600 items)' : '');
+    ($('pk-up') as HTMLButtonElement).disabled = !r.parent;
+    ($('pk-up') as HTMLButtonElement).dataset.path = r.parent ?? '';
+    const list = $('pk-list');
+    list.innerHTML = r.entries.length
+      ? r.entries.map((e: { name: string; path: string; kind: string; bytes?: number }) => `<button data-path="${d.esc(e.path)}" data-name="${d.esc(e.name)}" data-kind="${e.kind}" class="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[12px] text-slate-300 hover:bg-cyan-400/10"><span>${e.kind === 'dir' ? '📁' : '🖼'}</span><span class="truncate">${d.esc(e.name)}</span>${e.bytes != null ? `<span class="ml-auto font-mono text-[10px] text-slate-500">${(e.bytes / 1048576).toFixed(1)} MB</span>` : ''}</button>`).join('')
+      : '<div class="p-3 text-[12px] text-slate-500">No folders or pictures here.</div>';
+    list.querySelectorAll<HTMLButtonElement>('[data-path]').forEach((b) => b.addEventListener('click', () => { if (b.dataset.kind === 'dir') void pkGo(b.dataset.path!); else void pkChoose(b.dataset.path!); }));
+  }
+  async function pkChoose(file: string) {
+    const r = await d.bridge.refPick(file).catch((e: any) => ({ ok: false, message: String(e?.message ?? e) } as any));
+    if (!r.ok) { d.toast(r.message || 'That picture could not be used.'); return; }
+    $('picker').classList.add('hidden');
+    if (pkTarget === 'multi') { refs.push({ refId: r.ref!, url: r.url!, label: r.label ?? 'picture', role: refs.length === 0 ? 'character' : refs.length === 1 ? 'outfit' : 'general' }); renderRefs(); return; }
     setRef({ refId: r.ref, url: r.url!, w: r.width ?? 0, h: r.height ?? 0, label: r.label ?? 'picture' });
   }
+  async function pickFile(target: 'single' | 'multi' = 'single') {
+    pkTarget = target;
+    $('picker').classList.remove('hidden');
+    const roots = await d.bridge.refRoots().catch(() => [] as { label: string; path: string }[]);
+    const el = $('pk-roots');
+    el.innerHTML = roots.map((r, i) => `<button data-i="${i}" class="toggle">${d.esc(r.label)}</button>`).join('');
+    el.querySelectorAll<HTMLButtonElement>('[data-i]').forEach((b) => b.addEventListener('click', () => void pkGo(roots[Number(b.dataset.i)].path)));
+    if (pk.dir) await pkGo(pk.dir); else if (roots[0]) await pkGo(roots[0].path);
+  }
+  $('pk-up').addEventListener('click', () => { const p = ($('pk-up') as HTMLButtonElement).dataset.path; if (p) void pkGo(p); });
+  $('pk-close').addEventListener('click', () => $('picker').classList.add('hidden'));
+  (window as any).__pkGo = pkGo; // capture-mode verification navigates the picker to its own test folder
+
+  // ------------------------------------------------------------ references mode
+  const ROLES: [string, string][] = [['character', 'Character'], ['outfit', 'Outfit'], ['style', 'Style'], ['background', 'Background'], ['pose', 'Pose'], ['composition', 'Composition'], ['general', 'General']];
+  function renderRefs() {
+    const list = $('st-refs-list');
+    list.innerHTML = refs.length ? refs.map((r, i) => `<div class="flex items-center gap-2 rounded-lg border border-slate-700/50 p-1"><img src="${d.esc(r.url)}" alt="" class="h-10 w-10 rounded object-cover" /><span class="w-6 text-center font-mono text-[11px] text-slate-500">${i + 1}</span><select data-role="${i}" class="select flex-1 text-[11px]">${ROLES.map(([v, l]) => `<option value="${v}"${v === r.role ? ' selected' : ''}>${l}</option>`).join('')}</select><button data-del="${i}" class="icon-btn" title="Remove">✕</button></div>`).join('') : '<div class="text-[11px] text-slate-500">No pictures yet.</div>';
+    list.querySelectorAll<HTMLSelectElement>('[data-role]').forEach((el) => el.addEventListener('change', () => { refs[Number(el.dataset.role)].role = el.value; }));
+    list.querySelectorAll<HTMLButtonElement>('[data-del]').forEach((b) => b.addEventListener('click', () => { refs.splice(Number(b.dataset.del), 1); renderRefs(); }));
+    ($('st-refs-add') as HTMLButtonElement).disabled = refs.length >= 4;
+    const keys = d.settings()?.mediaKeys ?? {};
+    const sel = $<HTMLSelectElement>('st-refs-provider');
+    const cur = sel.value;
+    const opts = ([['openai', 'OpenAI (gpt-image)'], ['gemini', 'Google Gemini (image)']] as const).filter(([k]) => keys[k]);
+    sel.innerHTML = opts.length ? opts.map(([v, l]) => `<option value="${v}">${l}</option>`).join('') : '<option value="">No OpenAI or Gemini key: add one in Settings → Media Studio</option>';
+    if (opts.some(([v]) => v === cur)) sel.value = cur;
+    $('st-refs-consent-text').textContent = `Send ${refs.length || 'these'} picture${refs.length === 1 ? '' : 's'} to ${sel.selectedOptions[0]?.value ? sel.selectedOptions[0].text.replace(/ \(.*/, '') : 'the provider'} for this request`;
+    $<HTMLInputElement>('st-refs-consent').checked = false; // consent is per request and per set of pictures
+  }
+  $('st-refs-add').addEventListener('click', () => { if (refs.length < 4) void pickFile('multi'); });
+  $('st-refs-provider').addEventListener('change', renderRefs);
 
   // ------------------------------------------------------------ history
   async function loadHistory() {
@@ -202,7 +259,13 @@ export function initStudio(d: Deps) {
       steps: num('st-steps'), cfg: num('st-cfg'), seed: num('st-seed'),
       quality: $<HTMLSelectElement>('st-quality').value, profile: $<HTMLSelectElement>('st-profile').value || undefined,
     };
-    if (mode === 'txt2img') { req.aspect = $<HTMLSelectElement>('st-aspect').value; req.engine = ($<HTMLSelectElement>('st-engine-pref').value || undefined) as StudioRequest['engine']; }
+    if (mode === 'references') {
+      if (!refs.length) return d.toast('Add at least one reference picture.');
+      const provider = $<HTMLSelectElement>('st-refs-provider').value as 'openai' | 'gemini' | '';
+      if (!provider) return d.toast('Add an OpenAI or Gemini API key in Settings → Media Studio first.');
+      if (!$<HTMLInputElement>('st-refs-consent').checked) return d.toast('Tick "Send these pictures" to allow the upload for this request.');
+      req.refs = refs.map((r) => ({ ref: r.refId, role: r.role })); req.provider = provider; req.cloudConsent = true; req.aspect = $<HTMLSelectElement>('st-aspect').value;
+    } else if (mode === 'txt2img') { req.aspect = $<HTMLSelectElement>('st-aspect').value; req.engine = ($<HTMLSelectElement>('st-engine-pref').value || undefined) as StudioRequest['engine']; }
     else {
       if (!ref) return d.toast('Pick a reference picture first.');
       if (ref.file) req.file = ref.file; else req.ref = ref.refId;
@@ -214,6 +277,7 @@ export function initStudio(d: Deps) {
     $('st-status').textContent = 'Working…';
     try {
       const r = await d.bridge.studioGenerate(req);
+      if (mode === 'references') $<HTMLInputElement>('st-refs-consent').checked = false; // ask again next time
       $('st-status').textContent = r.message;
       if (r.ok && r.item) { result = r.item; showResult(); loadHistory(); }
       else if (!r.ok) d.toast(r.message.slice(0, 160));

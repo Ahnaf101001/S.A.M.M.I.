@@ -5,8 +5,9 @@ import assert from 'node:assert/strict';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { normalizeForCompare, isExcluded, isExcludedReal, containsExcluded, argsTouchExcluded, excludedPaths, setExcludedPaths, BUILTIN_EXCLUSIONS, EXCLUSION_REFUSAL } from '../main/exclusion';
-import { addReference, storeBuffer, getReference, purgeReferences, referenceDir, ReferenceError } from '../main/references';
+import { normalizeForCompare, isExcluded, isExcludedReal, containsExcluded, argsTouchExcluded, excludedPaths, setExcludedPaths, BUILTIN_EXCLUSIONS, EXCLUSION_REFUSAL, canonicalize, shellPolicy, expandShellVars } from '../main/exclusion';
+import { createRegistry } from '../main/tools';
+import { addReference, storeBuffer, getReference, purgeReferences, referenceDir, ReferenceError, browseFolder, browseRoots } from '../main/references';
 import { searchLocalFiles } from '../main/tools/memory';
 import { ToolRegistry } from '../main/tools/registry';
 import { ApprovalGate } from '../main/approval';
@@ -117,6 +118,147 @@ describe('privacy exclusion (string checks only, the excluded folder is never to
   });
 });
 
+describe('canonical paths: short names, links, never touching the excluded folder', () => {
+  const nodeFs = require('fs');
+  /** Run fn while recording every path given to lstat, stat, realpath, readlink, readdir, open and read. */
+  function spyFs<T>(fn: () => T): { result: T; touched: string[] } {
+    const names = ['lstatSync', 'statSync', 'readlinkSync', 'readdirSync', 'openSync', 'readFileSync', 'existsSync'];
+    const saved: Record<string, any> = {};
+    const touched: string[] = [];
+    for (const n of names) { saved[n] = nodeFs[n]; nodeFs[n] = (p: any, ...r: any[]) => { touched.push(String(p)); return saved[n](p, ...r); }; }
+    const rp = nodeFs.realpathSync.native;
+    nodeFs.realpathSync.native = (p: any, ...r: any[]) => { touched.push(String(p)); return rp(p, ...r); };
+    try { return { result: fn(), touched }; } finally { for (const n of names) nodeFs[n] = saved[n]; nodeFs.realpathSync.native = rp; }
+  }
+  const shortOf = (p: string): string | null => {
+    try {
+      const out = require('child_process').execFileSync('cmd.exe', ['/d', '/c', `for %I in ("${p}") do @echo %~sI`], { encoding: 'utf8' }).trim();
+      return out && out.toLowerCase() !== p.toLowerCase() ? out : null;
+    } catch { return null; }
+  };
+
+  test('a short-name component under an excluded folder\'s parent is refused without any filesystem call on it', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sammi-sn-'));
+    const secret = path.join(root, 'Long Excluded Folder');
+    setExcludedPaths([secret]);
+    try {
+      const { result, touched } = spyFs(() => canonicalize(path.join(root, 'LONGEX~1', 'a.png')));
+      assert.equal(result.excluded, true);
+      assert.equal(result.reason, 'short-name');
+      assert.ok(!touched.some((p) => /longex~1|long excluded folder/i.test(p)), 'neither the short nor the long name was touched: ' + touched.join(' | '));
+      assert.equal(isExcludedReal(path.join(root, 'LONGEX~2')), true, 'any ~N variant fails closed');
+    } finally { setExcludedPaths(loadSettings().privacy.excludedPaths); fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
+  test('a real 8.3 short name elsewhere is expanded to its long name', (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sammi-sn2-'));
+    const long = path.join(root, 'Another Long Folder Name');
+    fs.mkdirSync(long); fs.writeFileSync(path.join(long, 'f.txt'), 'x');
+    const short = shortOf(path.join(long, 'f.txt'));
+    try {
+      if (!short || !/~\d/.test(short)) { t.skip('8.3 names are not generated on this volume'); return; }
+      const c = canonicalize(short);
+      assert.equal(c.excluded, false);
+      assert.equal(c.path, normalizeForCompare(path.join(long, 'f.txt')));
+      setExcludedPaths([long]);
+      assert.equal(isExcludedReal(short), true, 'the short name of an excluded folder\'s file is caught when its parent is not an ancestor');
+    } finally { setExcludedPaths(loadSettings().privacy.excludedPaths); fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
+  test('a junction into an excluded folder is followed by reading the link, never by opening the target', (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sammi-jn-'));
+    const secret = path.join(root, 'secret'); fs.mkdirSync(secret);
+    const elsewhere = path.join(root, 'elsewhere'); fs.mkdirSync(elsewhere);
+    const alias = path.join(elsewhere, 'alias');
+    try { fs.symlinkSync(secret, alias, 'junction'); } catch { fs.rmSync(root, { recursive: true, force: true }); t.skip('junctions unavailable'); return; }
+    setExcludedPaths([secret]);
+    try {
+      const { result, touched } = spyFs(() => canonicalize(path.join(alias, 'deep', 'x.png')));
+      assert.equal(result.excluded, true);
+      assert.equal(result.reason, 'link');
+      assert.ok(!touched.some((p) => isExcluded(p)), 'nothing inside or at the excluded folder was touched: ' + touched.join(' | '));
+    } finally { setExcludedPaths(loadSettings().privacy.excludedPaths); fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
+  test('a link loop fails closed', (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sammi-loop-'));
+    const a = path.join(root, 'a'), b = path.join(root, 'b');
+    try { fs.symlinkSync(b, a, 'junction'); fs.symlinkSync(a, b, 'junction'); } catch { fs.rmSync(root, { recursive: true, force: true }); t.skip('junctions unavailable'); return; }
+    try { assert.equal(isExcludedReal(path.join(a, 'x')), true); } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
+  test('the built-in folder is decided by its name alone: no filesystem call at all', () => {
+    for (const p of ['H:\\IMG\\AI Made\\x.png', 'h:/img/ai made', 'H:\\IMG\\AIMADE~1\\x.png', 'H:\\IMG\\AI Made\\..\\AI Made\\y']) {
+      const { result, touched } = spyFs(() => isExcludedReal(p));
+      assert.equal(result, true, p);
+      assert.ok(!touched.some((x) => /ai made|aimade/i.test(x)), `${p} touched ${touched.join(' | ')}`);
+    }
+  });
+});
+
+describe('shell command policy', () => {
+  const cwd = 'C:\\Work';
+  const deny = String.raw`Get-ChildItem H:\IMG -Recurse
+dir H:\ /s
+ls H: -Recurse
+dir H:\IMG\A*
+Copy-Item H:\IMG\* D:\out
+Get-ChildItem H:\*\AI*
+Get-ChildItem H:/IMG/AI*/
+type H:\IMG\AIMADE~1\x.txt
+type "H:\IMG\AI Made\x.txt"
+gci $p -Recurse
+powershell -enc AAAA
+iex (gc x.ps1)
+[System.Text.Encoding]::UTF8.GetString([convert]::FromBase64String('SA=='))
+$d = [char]72 + ':\IMG'
+mklink /J C:\t H:\IMG
+New-Item -ItemType Junction -Path C:\t -Target C:\x
+subst X: H:\IMG
+New-PSDrive -Name X -PSProvider FileSystem -Root H:\
+cmd /c dir
+Start-Job { gci }
+dir /x H:\IMG`.split('\n');
+  const allow = String.raw`ipconfig
+git status
+npm test
+Get-ChildItem C:\Users -Recurse
+Get-ChildItem H:\*
+dir H:\IMG\*.png
+Get-Content .\package.json
+Select-String -Path C:\logs\*.log -Pattern error
+Get-ChildItem -Recurse
+Get-Process | Sort-Object WS -Descending | Select-Object -First 5`.split('\n');
+  test('refuses commands that reach or could reach the excluded folder', () => {
+    for (const c of deny) assert.equal(shellPolicy(c, cwd).ok, false, c);
+  });
+  test('allows ordinary commands', () => {
+    for (const c of allow) assert.equal(shellPolicy(c, cwd).ok, true, c + ' → ' + shellPolicy(c, cwd).reason);
+  });
+  test('environment variables are expanded before checking', () => {
+    const env = { ...process.env, PICS: 'H:\\IMG\\AI Made', ROOT: 'H:\\IMG' };
+    assert.equal(expandShellVars('dir %PICS%', env), 'dir H:\\IMG\\AI Made');
+    assert.equal(expandShellVars('gci $env:ROOT -Recurse', env), 'gci H:\\IMG -Recurse');
+    const saved = { ...process.env };
+    process.env.SAMMI_TEST_PICS = 'H:\\IMG\\AI Made'; process.env.SAMMI_TEST_ROOT = 'H:\\IMG';
+    try {
+      assert.equal(shellPolicy('dir %SAMMI_TEST_PICS%', cwd).ok, false);
+      assert.equal(shellPolicy('Get-ChildItem $env:SAMMI_TEST_ROOT -Recurse', cwd).ok, false);
+    } finally { delete process.env.SAMMI_TEST_PICS; delete process.env.SAMMI_TEST_ROOT; Object.assign(process.env, saved); }
+  });
+  test('working folder rules', () => {
+    assert.equal(shellPolicy('Get-ChildItem -Recurse', 'H:\\IMG').ok, false, 'recursion from an ancestor');
+    assert.equal(shellPolicy('dir', 'H:\\IMG').ok, true, 'a plain listing of the parent does not enter the folder');
+    assert.equal(shellPolicy('dir', 'H:\\IMG\\AI Made').ok, false, 'excluded working folder');
+  });
+  test('run_shell refuses through the real tool before starting a process', async () => {
+    const reg = createRegistry();
+    const r = await reg.get('run_shell')!.run({ command: 'Get-ChildItem H:\\IMG -Recurse', shell: 'powershell', timeoutSec: 5 } as any, { note() {}, cite() {} });
+    assert.equal(r.ok, false);
+    assert.match(r.summary, /privacy policy/);
+  });
+});
+
 describe('temporary reference store', () => {
   test('stores an explicitly chosen picture inside the data folder and reads it back by id', () => {
     const f = path.join(TMP_DATA, 'pick.png'); fs.writeFileSync(f, PNG);
@@ -149,6 +291,52 @@ describe('temporary reference store', () => {
     assert.deepEqual(getReference(fresh.id), PNG);
     assert.ok(fs.existsSync(other));
     assert.equal(loadSettings().privacy.referenceRetentionHours, 24);
+  });
+});
+
+describe('in-app reference picker', () => {
+  test('lists sub-folders and pictures, never shows or enters an excluded folder or a link into it', (t) => {
+    const nodeFs = require('fs');
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sammi-pk-'));
+    const blocked = path.join(root, 'Blocked Folder'); fs.mkdirSync(blocked);
+    fs.writeFileSync(path.join(blocked, 'inside.png'), PNG);
+    fs.mkdirSync(path.join(root, 'Albums'));
+    fs.writeFileSync(path.join(root, 'a.png'), PNG); fs.writeFileSync(path.join(root, 'notes.txt'), 'x'); fs.writeFileSync(path.join(root, '.hidden.png'), PNG);
+    let linked = true;
+    try { fs.symlinkSync(blocked, path.join(root, 'shortcut'), 'junction'); } catch { linked = false; }
+    setExcludedPaths([blocked]);
+    const touched: string[] = [];
+    const names = ['statSync', 'lstatSync', 'readdirSync', 'readFileSync', 'openSync'];
+    const saved: Record<string, any> = {};
+    for (const n of names) { saved[n] = nodeFs[n]; nodeFs[n] = (p: any, ...r: any[]) => { touched.push(path.resolve(String(p))); return saved[n](p, ...r); }; }
+    try {
+      const r = browseFolder(root);
+      assert.equal(r.ok, true);
+      assert.deepEqual(r.entries.map((e) => `${e.kind}:${e.name}`), ['dir:Albums', 'image:a.png']);
+      assert.ok(!touched.some((p) => p.toLowerCase().startsWith(blocked.toLowerCase())), 'the excluded folder was never touched');
+      const into = browseFolder(blocked);
+      assert.equal(into.ok, false); assert.equal(into.entries.length, 0); assert.equal(into.message, EXCLUSION_REFUSAL);
+      if (linked) { const via = browseFolder(path.join(root, 'shortcut')); assert.equal(via.ok, false, 'browsing through the junction is refused'); }
+      else t.diagnostic('junction part skipped: junctions unavailable');
+      assert.ok(!touched.some((p) => p.toLowerCase().startsWith(blocked.toLowerCase())), 'still never touched after refusals');
+    } finally {
+      for (const n of names) nodeFs[n] = saved[n];
+      setExcludedPaths(loadSettings().privacy.excludedPaths);
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('the parent of a folder is offered unless it is excluded; start points skip excluded folders', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sammi-pk2-'));
+    const sub = path.join(root, 'sub'); fs.mkdirSync(sub);
+    try {
+      assert.equal(browseFolder(sub).parent, root);
+      setExcludedPaths([path.join(root, 'Pictures')]);
+      fs.mkdirSync(path.join(root, 'Pictures')); fs.mkdirSync(path.join(root, 'Desktop'));
+      const roots = browseRoots(root, []);
+      assert.deepEqual(roots.map((r) => r.label), ['Desktop']);
+      assert.ok(!browseRoots(root, ['H:\\']).some((r) => isExcluded(r.path)));
+    } finally { setExcludedPaths(loadSettings().privacy.excludedPaths); fs.rmSync(root, { recursive: true, force: true }); }
   });
 });
 

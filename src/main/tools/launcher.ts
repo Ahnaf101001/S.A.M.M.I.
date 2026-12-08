@@ -3,6 +3,7 @@
 import * as fs from 'fs';
 import { spawn } from 'child_process';
 import { runPS, psq } from '../ps';
+import { isExcludedReal, EXCLUSION_REFUSAL } from '../exclusion';
 
 export type LaunchPlan =
   | { kind: 'explorer'; target: string; label: string }   // explorer.exe <target>
@@ -147,6 +148,8 @@ export interface LaunchResult { ok: boolean; label: string; how: string; error?:
 /** Open anything the user names. Never throws. */
 export async function launch(name: string, args = ''): Promise<LaunchResult> {
   const plan = planLaunch(name);
+  // privacy exclusion: folder/file targets and file arguments are checked (with link and short-name resolution) before launch
+  if ([plan.target, args].some((x) => x && /^("?[a-z]:[\\/]|\\\\)/i.test(x) && isExcludedReal(x.replace(/^"|"$/g, '')))) return { ok: false, label: plan.label, how: 'refused', error: EXCLUSION_REFUSAL };
   try {
     if (plan.kind === 'explorer') {
       if (/^[A-Z]:\\$/.test(plan.target) && !fs.existsSync(plan.target)) return { ok: false, label: plan.label, how: 'drive', error: `There's no ${plan.target.slice(0, 2)} drive on this PC` };

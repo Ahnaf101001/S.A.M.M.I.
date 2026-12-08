@@ -159,8 +159,10 @@ export interface SammiBridge {
   studioGenerate(req: StudioRequest): Promise<{ ok: boolean; item?: MediaItem; message: string; refused?: boolean }>;
   studioCancel(): Promise<boolean>;
   studioHistory(): Promise<MediaItem[]>;
-  /** Open a file picker in the main process and copy the chosen picture into the temporary reference store. */
-  pickReference(): Promise<{ ok: boolean; canceled?: boolean; ref?: string; url?: string; label?: string; width?: number; height?: number; message: string }>;
+  /** In-app reference picker: start folders, one folder's sub-folders and pictures (excluded folders never appear), and picking one picture. */
+  refRoots(): Promise<{ label: string; path: string }[]>;
+  refBrowse(dir: string): Promise<{ ok: boolean; dir: string; parent: string | null; entries: { name: string; path: string; kind: 'dir' | 'image'; bytes?: number }[]; truncated: boolean; message?: string }>;
+  refPick(file: string): Promise<{ ok: boolean; ref?: string; url?: string; label?: string; width?: number; height?: number; message: string; reason?: string }>;
   calibrateImageEngine(): Promise<PublicSettings>;
   newPairingPin(): Promise<PublicSettings>;
   memoryAction(action: 'list' | 'open' | 'export' | 'forget-all'): Promise<{ ok: boolean; message?: string; facts?: { text: string; note: string }[] }>;
@@ -172,8 +174,10 @@ export interface SammiBridge {
 
 /** One job from the Studio panel. Images travel as data URLs (reference picture, inpaint mask). */
 export interface StudioRequest {
-  mode: 'txt2img' | 'img2img' | 'inpaint' | 'outpaint';
+  mode: 'txt2img' | 'img2img' | 'inpaint' | 'outpaint' | 'references';
+  /** References mode: stored reference ids with roles, the cloud provider, and the user's consent to send them. */
+  refs?: { ref: string; role: string }[]; provider?: 'openai' | 'gemini'; cloudConsent?: boolean;
   prompt: string; negative?: string; sampler?: string; scheduler?: string; steps?: number | ''; cfg?: number | ''; seed?: number | '';
   aspect?: string; quality?: string; profile?: string; engine?: 'auto' | 'local' | 'cloud';
-  file?: string; /** Id from pickReference (temporary reference store). */ ref?: string; data?: string; mask?: string; strength?: number; pad?: { left: number; top: number; right: number; bottom: number };
+  file?: string; /** Id from pickReference (temporary reference store). */ ref?: string; mask?: string; strength?: number; pad?: { left: number; top: number; right: number; bottom: number };
 }

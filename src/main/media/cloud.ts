@@ -219,3 +219,61 @@ async function lumaRun(pathname: string, body: Record<string, unknown>, o: Opts,
 export function cloudKeys(): Record<string, boolean> {
   return { openai: !!getKey('OPENAI_API_KEY'), gemini: !!getKey('GEMINI_API_KEY'), stability: !!getKey('STABILITY_API_KEY'), fal: !!getKey('FAL_KEY'), replicate: !!getKey('REPLICATE_API_TOKEN'), luma: !!getKey('LUMA_API_KEY'), runway: !!getKey('RUNWAYML_API_SECRET') };
 }
+
+// ================================================================== reference pictures (cloud, explicit consent only)
+
+export type RefRole = 'character' | 'outfit' | 'style' | 'background' | 'pose' | 'composition' | 'general';
+export interface RefImage { buf: Buffer; mime: string; role: RefRole }
+
+const ROLE_TEXT: Record<RefRole, string> = {
+  character: 'the character: keep the same face shape, hairstyle, hair colour, eye colour and accessories',
+  outfit: 'the outfit: dress the character in these clothes, keeping their colours, cut and details',
+  style: 'the art style: match its rendering style, colour palette and brushwork',
+  background: 'the background and setting: keep this place, its layout and its mood',
+  pose: 'the pose: match the body position and camera angle',
+  composition: 'the composition: keep the framing, layout and lighting direction',
+  general: 'a general reference: use it as visual guidance',
+};
+
+/** Turn the user's prompt and the role of each picture into one instruction. Pure (unit-tested). */
+export function referencePrompt(prompt: string, roles: RefRole[], aspect: string, negative?: string): string {
+  const lines = roles.map((r, i) => `Image ${i + 1} is ${ROLE_TEXT[r] ?? ROLE_TEXT.general}.`);
+  return [`Create a new ${aspect} image using the attached reference images.`, ...lines, `Request: ${prompt}`, negative ? `Avoid: ${negative}` : '', 'Follow the references closely where they apply; exact likeness is not guaranteed.'].filter(Boolean).join('\n');
+}
+
+/** Gemini model used for reference conditioning when the configured image model can't take input images (Imagen can't). */
+export const GEMINI_REFERENCE_MODEL = 'gemini-2.5-flash-image';
+
+/**
+ * Reference-conditioned generation on a cloud provider. The caller must already have the user's consent to send these
+ * pictures (studioGenerate enforces it). Official endpoints only:
+ *  - OpenAI: POST /v1/images/edits (multipart, several image[] parts; gpt-image models);
+ *  - Gemini: POST /v1beta/models/{model}:generateContent with inline image parts (native image models).
+ */
+export async function cloudReferenceImage(p: 'openai' | 'gemini', prompt: string, refs: RefImage[], aspect: string, o: Opts & { negative?: string }, fetchImpl: typeof fetch = fetch): Promise<MediaResult> {
+  if (!refs.length) throw new Error('Add at least one reference picture.');
+  if (refs.length > 4) throw new Error('Use at most 4 reference pictures.');
+  const text = referencePrompt(prompt, refs.map((r) => r.role), aspect, o.negative);
+  if (p === 'openai') {
+    const key = need('OPENAI_API_KEY', 'OpenAI');
+    const model = /^gpt-image/i.test(o.model) ? o.model : 'gpt-image-1';
+    const form = new FormData();
+    form.append('model', model);
+    form.append('prompt', text);
+    form.append('size', openaiSize(aspect));
+    form.append('n', '1');
+    refs.forEach((r, i) => form.append('image[]', new Blob([r.buf], { type: r.mime }), `reference-${i + 1}.${r.mime.split('/')[1] === 'jpeg' ? 'jpg' : r.mime.split('/')[1]}`));
+    const j = await jsonOrThrow(await fetchImpl('https://api.openai.com/v1/images/edits', { method: 'POST', headers: { Authorization: `Bearer ${key}` }, body: form, signal: o.signal }), 'OpenAI Images');
+    const d = j.data?.[0];
+    if (d?.b64_json) return { buf: Buffer.from(d.b64_json, 'base64'), ext: 'png', engine: `OpenAI ${model} (references)` };
+    throw new Error('OpenAI returned no image');
+  }
+  const key = need('GEMINI_API_KEY', 'Gemini');
+  const model = /^imagen/i.test(o.model) ? GEMINI_REFERENCE_MODEL : o.model;
+  const parts: any[] = [{ text }, ...refs.map((r) => ({ inline_data: { mime_type: r.mime, data: r.buf.toString('base64') } }))];
+  const j = await jsonOrThrow(await fetchImpl(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, { method: 'POST', headers: { 'x-goog-api-key': key, 'Content-Type': 'application/json' }, body: JSON.stringify({ contents: [{ parts }], generationConfig: { responseModalities: ['TEXT', 'IMAGE'] } }), signal: o.signal }), 'Gemini');
+  const part = (j.candidates?.[0]?.content?.parts ?? []).find((x: any) => x.inlineData?.data || x.inline_data?.data);
+  const inl = part?.inlineData ?? part?.inline_data;
+  if (!inl) throw new Error('Gemini returned no image (the request may have been declined by Google).');
+  return { buf: Buffer.from(inl.data, 'base64'), ext: extFromMime(inl.mimeType ?? inl.mime_type ?? null, 'png'), engine: `Google ${model} (references)` };
+}

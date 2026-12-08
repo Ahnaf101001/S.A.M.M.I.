@@ -1,5 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
+import { shellPolicy, SHELL_REFUSAL, isExcludedReal, EXCLUSION_REFUSAL } from '../exclusion';
 import type { ToolDef, Tier } from './registry';
 import { runProcess, runPSJson } from '../ps';
 
@@ -52,6 +53,8 @@ export const developerTools: ToolDef[] = [
     describe: (a: any) => `Run ${a.shell === 'cmd' ? 'CMD' : 'PowerShell'} command: ${a.command}${a.cwd ? `  (in ${a.cwd})` : ''}`,
     examples: ['Run ipconfig', 'What node version do I have?', 'Run git status in H:\\projects\\app'],
     run: async (a: any) => {
+      const pol = shellPolicy(a.command, a.cwd);
+      if (!pol.ok) return { ok: false, summary: SHELL_REFUSAL(pol.reason!) };
       const args = a.shell === 'cmd' ? ['/d', '/s', '/c', a.command] : ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', a.command];
       const r = await runProcess(a.shell === 'cmd' ? 'cmd.exe' : 'powershell.exe', args, a.timeoutSec * 1000, a.cwd);
       const out = (r.stdout + (r.stderr ? '\n[stderr]\n' + r.stderr : '')).trim();
@@ -64,6 +67,7 @@ export const developerTools: ToolDef[] = [
     tier: 1, describe: (a: any) => `git ${a.action} in ${a.repo}`,
     examples: ['What changed in my repo H:\\code\\site?', 'Show the last 5 commits', 'git status dekhao'],
     run: async (a: any) => {
+      if (isExcludedReal(a.repo)) return { ok: false, summary: EXCLUSION_REFUSAL };
       const map: Record<string, string[]> = {
         status: ['status', '--short', '--branch'], diff: ['diff', '--stat'], diff_full: ['diff'], log: ['log', `-n${a.count}`, '--pretty=format:%h %ad %an %s', '--date=short'], branches: ['branch', '-a', '-vv'],
       };
@@ -79,6 +83,7 @@ export const developerTools: ToolDef[] = [
     examples: ['Tail the S.A.M.M.I. log', 'Show errors in H:\\app\\server.log'],
     run: async (a: any) => {
       let f = a.file;
+      if (isExcludedReal(f)) return { ok: false, summary: EXCLUSION_REFUSAL };
       if (/sammi|s\.a\.m\.m\.i/i.test(f) && !fs.existsSync(f)) f = path.join(__dirname, '..', '..', '..', 'logs', 'sammi.log');
       if (!fs.existsSync(f)) return { ok: false, summary: `File not found: ${f}` };
       const size = fs.statSync(f).size;
@@ -113,6 +118,7 @@ export const developerTools: ToolDef[] = [
     examples: ['Run the tests in H:\\code\\api', 'Build my project', 'List the scripts in this project'],
     run: async (a: any) => {
       const dir = a.project;
+      if (isExcludedReal(dir)) return { ok: false, summary: EXCLUSION_REFUSAL };
       if (!fs.existsSync(dir)) return { ok: false, summary: `Folder not found: ${dir}` };
       const scripts = detectScripts(dir);
       if (a.script === 'list') return { ok: true, summary: Object.keys(scripts).length ? 'Scripts: ' + Object.entries(scripts).map(([k, v]) => `${k} → ${v}`).join('; ') : 'No package.json scripts found.' };

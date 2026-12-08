@@ -7,7 +7,7 @@ import { Aspect, ASPECTS, aspectOf, sizeFor, composePrompt, saveMedia, resolveMe
 import { Quality, QUALITIES, targetSize, baseSize, ratioOf, imageDims } from './quality';
 import { comfyAvailable, a1111Available, comfyImage, comfyVideo, a1111Image, comfyUpscale, comfyImg2Img, comfyMasked, a1111Img2Img, padForOutpaint, cleanPad, Pad, SamplerTune, lanczosResize, ffmpegPath, storyboardVideo, storyboardShots, offlineSketch } from './local';
 import { applyProfile, cleanTune, UserProfile, USER_PROFILES } from './profile';
-import { cloudImage, cloudVideo, cloudKeys, freeImage, CloudImage, CloudVideo } from './cloud';
+import { cloudImage, cloudVideo, cloudKeys, freeImage, CloudImage, CloudVideo, cloudReferenceImage, type RefImage, type RefRole } from './cloud';
 import { imageEngine } from './engine';
 import { checkPrompt, SAFE_NEGATIVE, MATURE_NEGATIVE, ADULT_GUARD, refusalLine } from './safety';
 import { isExcludedReal } from '../exclusion';
@@ -432,4 +432,43 @@ export async function editImage(a: EditArgs, env: MediaEnv): Promise<{ item: Med
 /** Image-to-image: re-paint an existing picture with a prompt on the local engine (strength 0.2 = touch-up … 0.8 = reimagine). */
 export async function restyleImage(file: string, a: { prompt: string; strength?: number; quality?: Quality }, env: MediaEnv): Promise<{ item: MediaItem; quality: QualityReport }> {
   return editImage({ mode: 'img2img', file, prompt: a.prompt, strength: a.strength, quality: a.quality }, env);
+}
+
+// ------------------------------------------------------------------ reference-conditioned generation (cloud)
+
+export interface ReferenceArgs {
+  prompt: string; negative_prompt?: string; aspect?: Aspect; quality?: Quality;
+  provider: 'openai' | 'gemini';
+  refs: { buf: Buffer; role: RefRole }[];
+  /** The user agreed, for this request, to send these pictures to the provider. Required. */
+  cloudConsent: boolean;
+}
+
+/**
+ * Generate from up to 4 reference pictures with roles (character, outfit, style, background, pose, composition) on a
+ * cloud provider. Uploaded pictures may show real people, so Mature mode never applies here; the provider's own
+ * safety rules also apply and are not bypassed. Output is fitted to the requested quality like any other picture,
+ * and the report says what the provider painted natively and how it was enlarged.
+ */
+export async function referenceImage(a: ReferenceArgs, env: MediaEnv, fetchImpl?: typeof fetch): Promise<{ item: MediaItem; quality: QualityReport }> {
+  if (!a.cloudConsent) throw new Error('Sending pictures to a cloud service needs your OK for this request (tick "Send these pictures").');
+  if (env.mode === 'offline') throw new Error('Reference generation uses OpenAI or Gemini, which needs Online or Hybrid mode. Offline, use Image → Image on the local engine.');
+  const verdict = checkPrompt(a.prompt, { mature: false });
+  if (!verdict.ok) throw new MediaRefusal(refusalLine(env.lang, verdict.reason, true), verdict.reason!);
+  if (!cloudKeys()[a.provider]) throw new Error(`${a.provider === 'openai' ? 'OpenAI' : 'Gemini'} isn't set up: add its API key in Settings → Media Studio.`);
+  const refs: RefImage[] = a.refs.map((r) => {
+    const d = imageDims(r.buf);
+    if (!d) throw new Error('One of the reference pictures is not a PNG, JPEG or WebP image.');
+    const mime = r.buf.readUInt32BE(0) === 0x89504e47 ? 'image/png' : r.buf[0] === 0xff && r.buf[1] === 0xd8 ? 'image/jpeg' : 'image/webp';
+    return { buf: r.buf, mime, role: r.role };
+  });
+  const m = loadSettings().media;
+  const aspect = a.aspect ?? '1:1';
+  const quality: Quality = a.quality ?? 'standard';
+  env.note(`🎨 Sending ${refs.length} reference picture${refs.length > 1 ? 's' : ''} to ${a.provider === 'openai' ? 'OpenAI' : 'Gemini'} (you approved this request)…`);
+  const res = await cloudReferenceImage(a.provider, a.prompt, refs, aspect, { model: m.imageModels[a.provider], signal: env.signal, negative: a.negative_prompt }, fetchImpl);
+  const target = targetSize(quality, ratioOf(aspect));
+  const { res: fitted, report } = await fitToTarget(res, target, quality, env, 'cloud');
+  const params: MediaParams = { mode: 'references', negative: a.negative_prompt, aspect, quality, source: `${refs.length} reference(s): ${refs.map((r) => r.role).join(', ')}` };
+  return { item: saveMedia('image', fitted, a.prompt + ' (from references)', params), quality: report };
 }
