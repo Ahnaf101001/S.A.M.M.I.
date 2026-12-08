@@ -2,6 +2,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import type { ToolDef } from './registry';
+import { isExcluded, isExcludedReal, EXCLUSION_REFUSAL } from '../exclusion';
 import { searchVault, readNote, writeNote, appendNote, replaceInNote, slugify, archiveNote, resolveNote, vaultRoot, Embedder, listMemories, forgetMemories } from '../vault';
 
 let embedder: Embedder | undefined;
@@ -32,6 +33,7 @@ export function searchLocalFiles(query: string, folders: string[], maxResults = 
       if (results.length >= maxResults) return;
       if (e.name.startsWith('.') || e.name === 'node_modules' || e.name === '$RECYCLE.BIN') continue;
       const p = path.join(dir, e.name);
+      if (isExcluded(p)) continue; // privacy exclusion: never descend or read
       if (e.isDirectory()) { walk(p, depth + 1); continue; }
       scanned++;
       const name = e.name.toLowerCase();
@@ -50,7 +52,7 @@ export function searchLocalFiles(query: string, folders: string[], maxResults = 
       }
     }
   };
-  folders.map(expandPath).forEach((f) => walk(f, 0));
+  folders.map(expandPath).filter((f) => !isExcludedReal(f)).forEach((f) => walk(f, 0));
   return results;
 }
 
@@ -150,6 +152,7 @@ export const memoryTools: ToolDef[] = [
       const vaultish = !/^[a-z]:[\\/]/i.test(a.source) && !a.source.startsWith('~');
       if (vaultish && a.action === 'archive') return { ok: true, summary: `Archived to ${archiveNote(a.source)}.` };
       const src = vaultish ? resolveNote(a.source) : expandPath(a.source);
+      if (isExcludedReal(src)) return { ok: false, summary: EXCLUSION_REFUSAL };
       if (!fs.existsSync(src)) return { ok: false, summary: `Source not found: ${src}` };
       if (isProtectedPath(src)) return { ok: false, summary: 'Refused: that is a protected system location.' };
       let dest: string;
@@ -157,6 +160,7 @@ export const memoryTools: ToolDef[] = [
       else if (a.action === 'rename') { if (!a.destination) return { ok: false, summary: 'New name required.' }; dest = path.join(path.dirname(src), path.basename(a.destination)); }
       else { if (!a.destination) return { ok: false, summary: 'Destination folder required.' }; const d = vaultish ? path.join(vaultRoot(), a.destination) : expandPath(a.destination); fs.mkdirSync(d, { recursive: true }); dest = path.join(d, path.basename(src)); }
       if (isProtectedPath(dest)) return { ok: false, summary: 'Refused: destination is a protected system location.' };
+      if (isExcludedReal(dest) || isExcludedReal(path.dirname(dest))) return { ok: false, summary: EXCLUSION_REFUSAL };
       if (fs.existsSync(dest)) return { ok: false, summary: `Refused: ${dest} already exists (no overwrite).` };
       fs.mkdirSync(path.dirname(dest), { recursive: true });
       try { fs.renameSync(src, dest); } catch (e: any) {

@@ -18,6 +18,7 @@ const bridge: SammiBridge = {
   studioGenerate: (req) => ipcRenderer.invoke('studio-generate', req),
   studioCancel: () => ipcRenderer.invoke('studio-cancel'),
   studioHistory: () => ipcRenderer.invoke('studio-history'),
+  pickReference: () => ipcRenderer.invoke('pick-reference'),
   calibrateImageEngine: () => ipcRenderer.invoke('calibrate-image-engine'),
   newPairingPin: () => ipcRenderer.invoke('new-pairing-pin'),
   memoryAction: (action: 'list' | 'open' | 'export' | 'forget-all') => ipcRenderer.invoke('memory-action', action),

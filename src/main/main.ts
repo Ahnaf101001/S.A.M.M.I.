@@ -1,4 +1,5 @@
-import { app, BrowserWindow, globalShortcut, ipcMain, Tray, Menu, nativeImage, screen, desktopCapturer, session, Notification, shell, protocol, net } from 'electron';
+import { app, BrowserWindow, globalShortcut, ipcMain, Tray, Menu, nativeImage, screen, desktopCapturer, session, Notification, shell, protocol, net, dialog } from 'electron';
+import { addReference, getReference, purgeReferences, ReferenceError } from './references';
 import { execFile, execFileSync, spawn, ChildProcess } from 'child_process';
 import { pathToFileURL } from 'url';
 import * as fs from 'fs';
@@ -453,7 +454,9 @@ async function studioGenerate(q: any): Promise<{ ok: boolean; item?: MediaItem; 
       agent.logEntry({ kind: 'system', text: out.item.prompt, tool: 'Media Studio · Studio', media: out.item });
       return { ok: true, item: out.item, quality: out.quality, message: `Done with the ${out.how}${out.quality.actual ? ` · ${out.quality.actual.width}×${out.quality.actual.height}` : ''}.` };
     }
-    const data = dataUrlBuf(q?.data);
+    const refId = typeof q?.ref === 'string' ? q.ref : '';
+    const data = refId ? getReference(refId) ?? undefined : dataUrlBuf(q?.data);
+    if (refId && !data) return { ok: false, message: 'That reference picture has expired. Choose it again.' };
     const file = typeof q?.file === 'string' && q.file ? q.file : undefined;
     if (!data && !(file && resolveMediaFile(file))) return { ok: false, message: 'Pick a reference picture from the history or your PC first.' };
     const out = await editImage({ mode, prompt, ...common, file: data ? undefined : file, data, mask: dataUrlBuf(q?.mask), pad: q?.pad, strength: num(q?.strength), quality: q?.quality || undefined }, env);
@@ -581,6 +584,21 @@ function registerIpc() {
   ipcMain.handle('revoke-device', async (_e, id: string) => { const n = revokeDevice(String(id ?? '')); const ps = publicSettings(); emit({ type: 'settings', payload: ps }); return { ok: n > 0, removed: n, settings: ps }; });
   ipcMain.handle('emergency-stop', async () => { emergencyStop('HUD'); return true; });
   ipcMain.handle('studio-history', async () => listMedia(80).filter((m) => m.kind === 'image'));
+  // Reference pictures: the main process opens the picker and reads the file, so the privacy exclusion is enforced here.
+  ipcMain.handle('pick-reference', async () => {
+    try { purgeReferences(loadSettings().privacy.referenceRetentionHours); } catch { /* best effort */ }
+    const r = win ? await dialog.showOpenDialog(win, { title: 'Choose a reference picture', properties: ['openFile'], filters: [{ name: 'Pictures', extensions: ['png', 'jpg', 'jpeg', 'webp'] }] })
+      : await dialog.showOpenDialog({ title: 'Choose a reference picture', properties: ['openFile'], filters: [{ name: 'Pictures', extensions: ['png', 'jpg', 'jpeg', 'webp'] }] });
+    if (r.canceled || !r.filePaths[0]) return { ok: false, canceled: true, message: '' };
+    try {
+      const s = addReference(r.filePaths[0]);
+      log.info(`reference picture stored: ${s.id} (${s.width}x${s.height}, ${s.bytes} bytes)`);
+      return { ok: true, ref: s.id, url: s.dataUrl, label: s.name, width: s.width, height: s.height, message: '' };
+    } catch (e: any) {
+      if (e instanceof ReferenceError) { log.info('reference refused: ' + e.message); return { ok: false, message: e.message }; }
+      return { ok: false, message: String(e?.message ?? e).slice(0, 200) };
+    }
+  });
   ipcMain.handle('studio-cancel', async () => { studioAbort?.abort('cancelled'); studioAbort = null; return true; });
   ipcMain.handle('studio-generate', async (_e, q: any) => studioGenerate(q));
   ipcMain.on('hide', () => win?.hide());
@@ -733,6 +751,10 @@ app.whenReady().then(async () => {
     ownPids: () => ({ sammi: app.getAppMetrics().map((m) => m.pid), imageEngine: imageEngine.pid ? [imageEngine.pid] : [] }),
     loadedModels: () => ollama.loaded(),
   });
+  // Temporary reference pictures expire after privacy.referenceRetentionHours (checked at start and hourly).
+  const purgeRefs = () => { try { const n = purgeReferences(loadSettings().privacy.referenceRetentionHours); if (n) log.info(`removed ${n} expired reference picture(s)`); } catch { /* best effort */ } };
+  purgeRefs();
+  setInterval(purgeRefs, 3600_000).unref();
   createWindow();
 
   if (CAPTURE_MODE) {
@@ -741,7 +763,7 @@ app.whenReady().then(async () => {
     telemetry.on('telemetry', (t) => emit({ type: 'telemetry', payload: t }));
     await refreshModels().catch(() => {});
     await calibrateEngine().catch(() => {});
-    await runCaptureDemo(win!, emit, () => ({ ...publicSettings(), sttOnline: stt.installed() }), path.join(paths.guide, 'images'), { media: listMedia().find((m) => m.kind === 'video') ?? listMedia()[0] });
+    await runCaptureDemo(win!, emit, () => ({ ...publicSettings(), sttOnline: stt.installed() }), path.join(paths.guide, 'images'), { media: listMedia().find((m) => m.kind === 'video') ?? listMedia()[0], snoozeState: () => scheduler.ramSnoozedUntil, verifyFile: path.join(paths.logs, 'capture-verify.json') });
     shuttingDown = true;
     telemetry.stop();
     app.exit(0);

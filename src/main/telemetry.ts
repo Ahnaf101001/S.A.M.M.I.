@@ -4,6 +4,7 @@ import { spawn, ChildProcess } from 'child_process';
 import { EventEmitter } from 'events';
 import type { Telemetry } from '../shared/types';
 import { createLogger } from './logger';
+import { readRam, RAM_SOURCE, RAM_DEFINITION } from './memdiag';
 
 const log = createLogger('telemetry');
 
@@ -122,12 +123,13 @@ export class TelemetryService extends EventEmitter {
     const cur = cpuSnapshot();
     const load = computeCpuLoad(this.prevCpu, cur);
     this.prevCpu = cur;
-    const total = os.totalmem(), free = os.freemem();
+    const { totalBytes: total, availBytes: free } = readRam();
     const cpus = os.cpus();
     return {
       ts: Date.now(),
       cpu: { load, temp: this.cpuTemp, cores: cpus.length, model: cpus[0]?.model?.trim() ?? 'CPU' },
       ram: { usedGB: round((total - free) / 1073741824, 1), totalGB: round(total / 1073741824, 1), percent: round(((total - free) / total) * 100, 1) },
+      ramMeta: { source: RAM_SOURCE, definition: RAM_DEFINITION, intervalMs: this.intervalMs },
       gpu: this.gpu,
       disks: this.disks,
       net: { ...this.net },

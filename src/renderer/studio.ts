@@ -11,7 +11,7 @@ const MASK_MAX = 2048; // longest side of the mask bitmap
 export function initStudio(d: Deps) {
   let mode: Mode = 'txt2img';
   let busy = false;
-  let ref: { file?: string; data?: string; url: string; w: number; h: number; label: string } | null = null;
+  let ref: { file?: string; refId?: string; url: string; w: number; h: number; label: string } | null = null;
   let result: MediaItem | null = null;
   let showing: 'ref' | 'result' = 'ref';
   let erase = false;
@@ -72,7 +72,7 @@ export function initStudio(d: Deps) {
     empty.innerHTML = edit
       ? 'Pick a reference picture: click <b>Use</b> under one in History, or <button id="st-pick" class="ghost-btn mt-2">Choose a file…</button><br><span class="text-slate-600">A picked file stays on this PC and is not added to the gallery.</span>'
       : 'Your picture appears here. History on the right keeps every picture with the settings it was made with.';
-    $('st-pick')?.addEventListener('click', () => $<HTMLInputElement>('st-file').click());
+    $('st-pick')?.addEventListener('click', () => { void pickFile(); });
     if (!showRef || !ref) return;
     const stage = $('st-stage');
     const p = mode === 'outpaint' ? pad() : { left: 0, top: 0, right: 0, bottom: 0 };
@@ -137,15 +137,12 @@ export function initStudio(d: Deps) {
     img.src = r.url;
     if (mode === 'txt2img') setMode('img2img');
   }
-  $<HTMLInputElement>('st-file').addEventListener('change', (e) => {
-    const f = (e.target as HTMLInputElement).files?.[0];
-    (e.target as HTMLInputElement).value = '';
-    if (!f) return;
-    if (f.size > 25 * 1024 * 1024) return d.toast('That picture is larger than 25 MB.');
-    const rd = new FileReader();
-    rd.onload = () => setRef({ data: String(rd.result), url: String(rd.result), w: 0, h: 0, label: f.name });
-    rd.readAsDataURL(f);
-  });
+  // The main process opens the picker and reads the file, so the privacy exclusion list is enforced there, not here.
+  async function pickFile() {
+    const r = await d.bridge.pickReference().catch((e: any) => ({ ok: false, message: String(e?.message ?? e) } as { ok: boolean; message: string; canceled?: boolean; ref?: string; url?: string; label?: string; width?: number; height?: number }));
+    if (!r.ok) { if (!r.canceled && r.message) d.toast(r.message); return; }
+    setRef({ refId: r.ref, url: r.url!, w: r.width ?? 0, h: r.height ?? 0, label: r.label ?? 'picture' });
+  }
 
   // ------------------------------------------------------------ history
   async function loadHistory() {
@@ -208,7 +205,7 @@ export function initStudio(d: Deps) {
     if (mode === 'txt2img') { req.aspect = $<HTMLSelectElement>('st-aspect').value; req.engine = ($<HTMLSelectElement>('st-engine-pref').value || undefined) as StudioRequest['engine']; }
     else {
       if (!ref) return d.toast('Pick a reference picture first.');
-      if (ref.file) req.file = ref.file; else req.data = ref.data;
+      if (ref.file) req.file = ref.file; else req.ref = ref.refId;
       req.strength = Number($<HTMLInputElement>('st-strength').value);
       if (mode === 'inpaint') { if (!maskDirty) return d.toast('Paint over the part to change first.'); req.mask = maskBmp.toDataURL('image/png'); }
       if (mode === 'outpaint') { const p = pad(); if (!(p.left + p.top + p.right + p.bottom)) return d.toast('Set how far to extend (left / top / right / bottom).'); req.pad = p; }

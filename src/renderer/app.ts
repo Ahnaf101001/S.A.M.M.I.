@@ -203,6 +203,10 @@ function renderTelemetry(t: Telemetry) {
   $('m-cpu-sub').textContent = `${t.cpu.cores} threads · ${t.cpu.temp != null ? t.cpu.temp.toFixed(0) + '°C' : 'temp n/a'}`;
   $('m-ram').textContent = `${t.ram.percent.toFixed(1)}%`;
   $('m-ram-sub').textContent = `${t.ram.usedGB.toFixed(1)} / ${t.ram.totalGB.toFixed(1)} GB`;
+  if (t.ramMeta) $('ram-card').title = `Measured ${new Date(t.ts).toLocaleTimeString()} · every ${(t.ramMeta.intervalMs / 1000).toFixed(1)} s
+Source: ${t.ramMeta.source}
+${t.ramMeta.definition}
+Click for the memory report.`;
   if (t.gpu) {
     $('m-gpu').textContent = t.gpu.load != null ? `${t.gpu.load}%` : '–';
     $('m-gpu-sub').textContent = `${t.gpu.temp != null ? t.gpu.temp + '°C · ' : ''}${t.gpu.vramUsedMB != null ? (t.gpu.vramUsedMB / 1024).toFixed(1) + '/' + ((t.gpu.vramTotalMB ?? 0) / 1024).toFixed(1) + ' GB VRAM' : ''}`;
@@ -652,7 +656,9 @@ const gbs = (mb: number) => (mb / 1024).toFixed(1) + ' GB';
 function renderMemory(r: any) {
   $('memory').classList.remove('hidden');
   const lv = $('mem-level'); lv.textContent = r.ram.level; lv.className = 'rounded-full border px-2 py-0.5 text-[10px] uppercase tracking-widest ' + (LEVEL_CLS[r.ram.level] ?? '');
-  $('mem-time').textContent = 'measured ' + new Date(r.ts).toLocaleTimeString();
+  $('mem-time').textContent = 'measured ' + new Date(r.measure?.sampledAt ?? r.ts).toLocaleTimeString();
+  if (r.measure) $('mem-time').title = `Source: ${r.measure.source}
+${r.measure.definition}`;
   if (r.snoozedUntil !== undefined) { snoozedUntil = r.snoozedUntil; syncSnooze(); }
   const cell = (k: string, v: string) => `<div class="rounded-lg border border-cyan-400/10 bg-black/30 px-2 py-1.5"><div class="text-[9px] uppercase tracking-widest text-slate-500">${k}</div><div class="text-white">${v}</div></div>`;
   $('mem-summary').innerHTML = cell('Used', `${r.ram.usedGB} / ${r.ram.totalGB} GB`) + cell('Free', `${r.ram.availGB} GB`) + cell('Usage', `${r.ram.percent}%`) +

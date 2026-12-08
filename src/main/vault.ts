@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { paths, ensureDir } from './paths';
+import { isExcluded } from './exclusion';
 
 export const VAULT_FOLDERS = ['projects', 'preferences', 'daily-notes', 'knowledge', 'drafts', 'archive'];
 
@@ -86,6 +87,7 @@ export function listNotes(): string[] {
     for (const e of entries) {
       if (e.name.startsWith('.')) continue;
       const p = path.join(d, e.name);
+      if (isExcluded(p)) continue;
       if (e.isDirectory()) walk(p);
       else if (/\.(md|markdown|txt)$/i.test(e.name)) out.push(path.relative(root, p).replace(/\\/g, '/'));
     }

@@ -7,7 +7,7 @@ import type { HudEvent, PublicSettings, CoreState, MediaItem } from '../shared/t
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** Drive the real HUD through every state and save annotated-ready screenshots for the manuals. */
-export async function runCaptureDemo(win: BrowserWindow, emit: (e: HudEvent) => void, settings: () => PublicSettings, outDir: string, opts: { media?: MediaItem } = {}) {
+export async function runCaptureDemo(win: BrowserWindow, emit: (e: HudEvent) => void, settings: () => PublicSettings, outDir: string, opts: { media?: MediaItem; snoozeState?: () => number; verifyFile?: string } = {}) {
   fs.mkdirSync(outDir, { recursive: true });
   win.show();
   win.setSize(1360, 840);
@@ -119,5 +119,22 @@ export async function runCaptureDemo(win: BrowserWindow, emit: (e: HudEvent) => 
   for (let i = 0; i < 40; i++) { await wait(250); if (await win.webContents.executeJavaScript(`document.querySelectorAll('#mem-rows tr').length`)) break; }
   await wait(400);
   await snap('memory-panel', '#memory .modal-card');
+  // Live check of Snooze through the real button: renderer click -> IPC -> scheduler state, then resume.
+  if (opts.snoozeState) {
+    const js = (c: string) => win.webContents.executeJavaScript(c);
+    const before = opts.snoozeState();
+    const t0 = Date.now();
+    await js(`document.getElementById('mem-snooze').click()`);
+    let after = 0;
+    for (let i = 0; i < 20 && !after; i++) { await wait(150); after = opts.snoozeState(); }
+    const labelOn = await js(`document.getElementById('mem-snooze').textContent`);
+    await js(`document.getElementById('mem-snooze').click()`);
+    let resumed = -1;
+    for (let i = 0; i < 20; i++) { await wait(150); resumed = opts.snoozeState(); if (resumed === 0) break; }
+    const labelOff = await js(`document.getElementById('mem-snooze').textContent`);
+    const result = { at: new Date().toISOString(), before, after, snoozeMinutes: after ? Math.round((after - t0) / 60000) : 0, labelOn, resumed, labelOff,
+      pass: before === 0 && after > t0 && Math.abs((after - t0) / 60000 - 60) < 1 && resumed === 0 && /Snooze/.test(labelOff) };
+    if (opts.verifyFile) fs.writeFileSync(opts.verifyFile, JSON.stringify(result, null, 2));
+  }
   await win.webContents.executeJavaScript(`document.getElementById('mem-close').click()`);
 }

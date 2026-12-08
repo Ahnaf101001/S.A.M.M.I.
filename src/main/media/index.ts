@@ -10,6 +10,7 @@ import { applyProfile, cleanTune, UserProfile, USER_PROFILES } from './profile';
 import { cloudImage, cloudVideo, cloudKeys, freeImage, CloudImage, CloudVideo } from './cloud';
 import { imageEngine } from './engine';
 import { checkPrompt, SAFE_NEGATIVE, MATURE_NEGATIVE, ADULT_GUARD, refusalLine } from './safety';
+import { isExcludedReal } from '../exclusion';
 
 export interface MediaEnv {
   mode: NetworkMode;
@@ -236,7 +237,7 @@ export async function generateImage(a: ImageArgs, env: MediaEnv): Promise<{ item
 
 /** Upscale an existing gallery image to a quality preset or exact size (AI upscaler when available). */
 export async function upscaleImage(file: string, a: { quality?: Quality; width?: number; height?: number }, env: MediaEnv): Promise<{ item: MediaItem; quality: QualityReport }> {
-  const full = resolveMediaFile(file) ?? (fs.existsSync(file) ? file : null);
+  const full = resolveMediaFile(file) ?? (!isExcludedReal(file) && fs.existsSync(file) ? file : null);
   if (!full) throw new Error(`I can't find "${file}" in the media folder.`);
   const buf = fs.readFileSync(full);
   const dims = imageDims(buf);
@@ -375,7 +376,7 @@ export async function editImage(a: EditArgs, env: MediaEnv): Promise<{ item: Med
     if (a.data.length > MAX_UPLOAD) throw new Error('That picture is larger than 25 MB.');
     buf = a.data;
   } else {
-    const full = a.file ? resolveMediaFile(a.file) ?? (fs.existsSync(a.file) ? a.file : null) : null;
+    const full = a.file ? resolveMediaFile(a.file) ?? (!isExcludedReal(a.file) && fs.existsSync(a.file) ? a.file : null) : null;
     if (!full) throw new Error(`I can't find "${a.file ?? ''}" in the media folder.`);
     buf = fs.readFileSync(full); ext = path.extname(full).slice(1).toLowerCase() || 'png'; name = path.basename(full);
   }

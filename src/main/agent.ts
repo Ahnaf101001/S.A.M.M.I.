@@ -11,6 +11,7 @@ import { loadSettings, getKey } from './config';
 import { getProvider, ollama, ChatMessage, ToolsUnsupportedError, ToolCall } from './providers';
 import { paths, ensureDir } from './paths';
 import { listNotes, vaultRoot } from './vault';
+import { argsTouchExcluded, EXCLUSION_REFUSAL } from './exclusion';
 import { createLogger, isLoggerQuiet } from './logger';
 
 const log = createLogger('agent');
@@ -209,6 +210,12 @@ export class Agent {
     const allowed = toolAllowed(tool.domain, loadSettings().networkMode, this.avail().internet);
     if (!allowed.ok) { this.logEntry({ kind: 'tool', tool: name, text: `${name} skipped — ${allowed.reason}`, status: 'error' }); return { ok: false, summary: allowed.reason!, say: allowed.reason }; }
     const args = { ...(rawArgs ?? {}) };
+    const hit = argsTouchExcluded(args);
+    if (hit) {
+      log.warn(`tool ${name} refused: arguments name ${hit} (privacy exclusion)`);
+      this.logEntry({ kind: 'tool', tool: name, text: `${name} refused: excluded folder`, status: 'error' });
+      return { ok: false, summary: EXCLUSION_REFUSAL, say: EXCLUSION_REFUSAL };
+    }
     const logId = this.logEntry({ kind: 'tool', tool: name, text: tool.describe(args as any), status: 'running' });
     const t0 = Date.now();
     try {

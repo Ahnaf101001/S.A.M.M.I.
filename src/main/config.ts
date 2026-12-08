@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { paths, ensureDir } from './paths';
+import { setExcludedPaths } from './exclusion';
 import type { ProviderId } from '../shared/types';
 import * as crypto from 'crypto';
 
@@ -32,6 +33,8 @@ export interface Settings {
   location: string; // for weather default
   watchdog: { cpuTempC: number; gpuTempC: number; ramPercent: number; /** At ≥95 % and while Sammy is idle, unload her own local models automatically (never touches other apps). */ ramAutoOptimize: boolean };
   routines: { thermalWatchdog: boolean; ramWatchdog: boolean; dailyBrief: boolean; dailyBriefTime: string };
+  /** Folders S.A.M.M.I. must never open, list, read, index or upload from. Enforced in the main process (exclusion.ts); built-in entries cannot be removed here. */
+  privacy: { excludedPaths: string[]; /** Hours an uploaded reference picture is kept in the temporary reference store. */ referenceRetentionHours: number };
   safeApps: string[];
   /** offline = local only · online = cloud LLM + web + cloud media · hybrid = local for system tasks, cloud/web when available */
   networkMode: NetworkMode;
@@ -139,6 +142,7 @@ export const DEFAULT_SETTINGS: Settings = {
   location: 'Dhaka',
   watchdog: { cpuTempC: 90, gpuTempC: 85, ramPercent: 90, ramAutoOptimize: true },
   routines: { thermalWatchdog: true, ramWatchdog: true, dailyBrief: false, dailyBriefTime: '09:00' },
+  privacy: { excludedPaths: ['H:\\IMG\\AI Made'], referenceRetentionHours: 24 },
   networkMode: 'hybrid',
   thermalMode: 'balanced',
   ollamaKeepAlive: '5m',
@@ -188,6 +192,7 @@ export function loadSettings(): Settings {
     }
   }
   current = deepMerge(DEFAULT_SETTINGS, file);
+  setExcludedPaths(current.privacy?.excludedPaths);
   let dirty = !existed;
   // Upgrading an existing install: don't show the first-run wizard again.
   if (existed && (file as any).firstRunDone === undefined) { current.firstRunDone = true; dirty = true; }
@@ -202,6 +207,7 @@ export function loadSettings(): Settings {
 
 export function saveSettings(s: Settings) {
   current = s;
+  setExcludedPaths(s.privacy?.excludedPaths);
   ensureDir(paths.config);
   fs.writeFileSync(paths.settingsFile, JSON.stringify(s, null, 2), 'utf8');
 }

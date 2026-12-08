@@ -6,10 +6,14 @@ export type ProviderId = 'ollama' | 'gemini' | 'openai';
 
 export type Lang = 'en' | 'bn';
 
+export interface RamMeta { source: string; definition: string; intervalMs: number }
+
 export interface Telemetry {
   ts: number;
   cpu: { load: number; temp: number | null; cores: number; model: string };
   ram: { usedGB: number; totalGB: number; percent: number };
+  /** How the RAM numbers were measured (shown in the dashboard tooltip and the memory report). */
+  ramMeta?: RamMeta;
   gpu: { name: string; load: number | null; vramUsedMB: number | null; vramTotalMB: number | null; temp: number | null } | null;
   disks: { mount: string; freeGB: number; totalGB: number }[];
   net: { rxKBps: number; txKBps: number };
@@ -155,6 +159,8 @@ export interface SammiBridge {
   studioGenerate(req: StudioRequest): Promise<{ ok: boolean; item?: MediaItem; message: string; refused?: boolean }>;
   studioCancel(): Promise<boolean>;
   studioHistory(): Promise<MediaItem[]>;
+  /** Open a file picker in the main process and copy the chosen picture into the temporary reference store. */
+  pickReference(): Promise<{ ok: boolean; canceled?: boolean; ref?: string; url?: string; label?: string; width?: number; height?: number; message: string }>;
   calibrateImageEngine(): Promise<PublicSettings>;
   newPairingPin(): Promise<PublicSettings>;
   memoryAction(action: 'list' | 'open' | 'export' | 'forget-all'): Promise<{ ok: boolean; message?: string; facts?: { text: string; note: string }[] }>;
@@ -169,5 +175,5 @@ export interface StudioRequest {
   mode: 'txt2img' | 'img2img' | 'inpaint' | 'outpaint';
   prompt: string; negative?: string; sampler?: string; scheduler?: string; steps?: number | ''; cfg?: number | ''; seed?: number | '';
   aspect?: string; quality?: string; profile?: string; engine?: 'auto' | 'local' | 'cloud';
-  file?: string; data?: string; mask?: string; strength?: number; pad?: { left: number; top: number; right: number; bottom: number };
+  file?: string; /** Id from pickReference (temporary reference store). */ ref?: string; data?: string; mask?: string; strength?: number; pad?: { left: number; top: number; right: number; bottom: number };
 }

@@ -3,7 +3,15 @@
  * Every number comes from Windows (Get-Process / Win32_OperatingSystem) or Ollama's /api/ps — nothing is estimated.
  * Kept free of Electron imports so the pure parts are unit-tested.
  */
+import * as os from 'os';
 import { runPSJson } from './ps';
+
+/** One authoritative RAM counter for the dashboard, the watchdog and the memory report. */
+export const RAM_SOURCE = 'Windows GlobalMemoryStatusEx (Node os.totalmem / os.freemem)';
+export const RAM_DEFINITION = 'used = total physical memory minus available memory (free + standby). Task Manager "In use" can differ by a few hundred MB: it also counts hardware-reserved and compressed memory and samples at a different moment.';
+
+/** Read the authoritative counter now. */
+export function readRam(): { totalBytes: number; availBytes: number } { return { totalBytes: os.totalmem(), availBytes: os.freemem() }; }
 
 export type MemCategory = 'sammi' | 'ai' | 'browser' | 'system' | 'dev' | 'app';
 export type RamLevel = 'normal' | 'elevated' | 'high' | 'critical' | 'severe';
@@ -21,6 +29,8 @@ export interface MemReport {
   imageEngineRunning: boolean;
   growth: Growth[];
   stats: { peakPercent: number; peakAt: number; avg1hPercent: number | null; samples: number };
+  /** When and how the RAM figures were measured. */
+  measure?: { sampledAt: number; source: string; definition: string };
   advice: string[];
   /** One readable paragraph (activity log / chat). */
   text: string;
@@ -191,13 +201,15 @@ export async function diagnoseMemory(): Promise<MemReport> {
   const rows: ProcRow[] = (Array.isArray(raw.procs) ? raw.procs : [raw.procs]).filter(Boolean).map((x: any) => ({ name: String(x.n), pid: Number(x.p), wsMB: Number(x.w) || 0, privMB: Number(x.m) || 0 }));
   const groups = groupProcesses(rows, own);
   recordHistory(history, groups, ts);
-  const totalKB = Number(raw.total), freeKB = Number(raw.free);
+  // Same counter as the dashboard (telemetry.ts), read right after the process list: WMI FreePhysicalMemory is not used for RAM.
+  const now = readRam();
+  const totalKB = now.totalBytes / 1024, freeKB = now.availBytes / 1024;
   const r1 = (n: number) => Math.round(n * 10) / 10;
   const percent = r1(((totalKB - freeKB) / totalKB) * 100);
   const ram = { totalGB: r1(totalKB / 1048576), usedGB: r1((totalKB - freeKB) / 1048576), availGB: r1(freeKB / 1048576), percent, level: ramLevel(percent) };
   const commit = raw.vtotal ? { usedGB: r1((Number(raw.vtotal) - Number(raw.vfree)) / 1048576), limitGB: r1(Number(raw.vtotal) / 1048576) } : null;
   const growth = findGrowth(history, ts);
-  const base = { ts, ram, commit, groups, models, imageEngineRunning: own.imageEngine.length > 0, growth,
+  const base = { ts, measure: { sampledAt: Date.now(), source: RAM_SOURCE, definition: RAM_DEFINITION }, ram, commit, groups, models, imageEngineRunning: own.imageEngine.length > 0, growth,
     stats: { peakPercent: ramStats.peakPercent, peakAt: ramStats.peakAt, avg1hPercent: ramStats.avg(60, ts), samples: ramStats.samples } };
   const advice = buildAdvice(base);
   const rep: MemReport = { ...base, advice, text: '' };

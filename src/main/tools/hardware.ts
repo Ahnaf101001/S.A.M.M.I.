@@ -8,6 +8,7 @@ import { paths } from '../paths';
 import { diagnoseMemory } from '../memdiag';
 import { ollama } from '../providers/ollama';
 import { imageEngine } from '../media/engine';
+import { isExcluded, isExcludedReal, excludedPaths, containsExcluded, EXCLUSION_REFUSAL } from '../exclusion';
 
 const arr = <T>(x: T | T[] | null | undefined): T[] => (x == null ? [] : Array.isArray(x) ? x : [x]);
 
@@ -26,7 +27,7 @@ export function scanTemp(minAgeHours = 24, roots = tempRoots()) {
     try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
     for (const e of entries) {
       const p = path.join(dir, e.name);
-      if (e.isSymbolicLink()) continue;
+      if (e.isSymbolicLink() || isExcluded(p)) continue;
       if (e.isDirectory()) walk(p, depth + 1);
       else if (e.isFile()) {
         try { const s = fs.statSync(p); if (s.mtimeMs < cutoff) files.push({ path: p, size: s.size }); } catch { /* locked */ }
@@ -123,9 +124,17 @@ export const hardwareTools: ToolDef[] = [
       }
       let p = a.path.replace(/^~|%USERPROFILE%/i, os.homedir());
       if (/^(downloads|documents|desktop|pictures|videos|music)$/i.test(p)) p = path.join(os.homedir(), p[0].toUpperCase() + p.slice(1).toLowerCase());
-      const script = `@(Get-ChildItem -LiteralPath ${psq(p)} -Directory -Force -ErrorAction SilentlyContinue | ForEach-Object { $s=(Get-ChildItem -LiteralPath $_.FullName -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum; [pscustomobject]@{Name=$_.Name; GB=[math]::Round($s/1GB,2)} } | Sort-Object GB -Descending | Select-Object -First ${a.top}) | ConvertTo-Json -Compress`;
+      if (isExcludedReal(p)) return { ok: false, summary: EXCLUSION_REFUSAL };
+      // Privacy exclusions: a folder that contains an excluded folder is measured by a pruning walk that never enters it.
+      const ex = excludedPaths();
+      const pruned = containsExcluded(p, ex);
+      const script = `$ex=@(${ex.map(psq).join(',')})
+function X($q){ $n=$q.ToLower().TrimEnd('\\'); foreach($e in $ex){ if($n -eq $e -or $n.StartsWith($e+'\\')){ return $true } }; return $false }
+function C($q){ $n=$q.ToLower().TrimEnd('\\')+'\\'; foreach($e in $ex){ if($e.StartsWith($n)){ return $true } }; return $false }
+function Sz($d){ $s=0; foreach($i in @(Get-ChildItem -LiteralPath $d -Force -ErrorAction SilentlyContinue)){ if(X $i.FullName){ continue }; if($i.PSIsContainer){ if(-not ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)){ $s+=Sz $i.FullName } } else { $s+=$i.Length } }; return $s }
+@(Get-ChildItem -LiteralPath ${psq(p)} -Directory -Force -ErrorAction SilentlyContinue | Where-Object { -not (X $_.FullName) } | ForEach-Object { if (C $_.FullName) { $s=Sz $_.FullName } else { $s=(Get-ChildItem -LiteralPath $_.FullName -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum }; [pscustomobject]@{Name=$_.Name; GB=[math]::Round($s/1GB,2)} } | Sort-Object GB -Descending | Select-Object -First ${a.top}) | ConvertTo-Json -Compress`;
       const rows = arr(await runPSJson<any[]>(script, 90000));
-      return { ok: true, data: rows, summary: `Largest folders in ${p}: ` + rows.map((r: any) => `${r.Name} ${r.GB} GB`).join(', ') + `. Drives: ${drives}.` };
+      return { ok: true, data: rows, summary: `Largest folders in ${p}: ` + rows.map((r: any) => `${r.Name} ${r.GB} GB`).join(', ') + (pruned ? " (privacy-excluded folders were skipped, not measured)" : "") + `. Drives: ${drives}.` };
     },
   },
   {
