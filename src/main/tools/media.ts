@@ -76,7 +76,10 @@ export const mediaTools: ToolDef[] = [
       if (!a.quality) a.quality = qualityFromText(text);
       if (!a.aspect && !(a.width && a.height)) a.aspect = aspectFromText(text);
       // "draw yourself" → Sammy's established look (her face/hair stay, outfit and pose follow the request)
-      if (a.character === 'sammy' || SELF.test(String(a.prompt ?? ''))) {
+      // The small local model sometimes sets character:'sammy' for unrelated subjects ("a female zombie…"),
+      // which silently replaced the user's subject. Only honour it when the user's own words point at her.
+      const asksSelf = ctx.userText ? SELF.test(ctx.userText) : (a.character === 'sammy' || SELF.test(String(a.prompt ?? '')));
+      if (asksSelf) {
         const look = sammyLook();
         const scene = String(a.prompt ?? '').replace(SELF, '').replace(/^\s*(of|a|an)\s+/i, '').trim();
         a.prompt = [look.core, OUTFIT.test(scene) ? '' : look.style, scene].filter(Boolean).join(', ');
