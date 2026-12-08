@@ -40,8 +40,6 @@ export class NeuralCore {
   private perf: PerfProfile = DEFAULT_PERF;
   fps = 0;
   state: CoreState = 'idle';
-  /** hide the centre wordmark while Sammy's portrait sits in the core */
-  showLabel = true;
   onFps?: (fps: number) => void;
 
   constructor(private canvas: HTMLCanvasElement, perf?: PerfProfile) {
@@ -274,7 +272,6 @@ export class NeuralCore {
     ctx.beginPath(); ctx.arc(cx, cy, R * 0.55, 0, Math.PI * 2); ctx.fill();
 
     ctx.globalCompositeOperation = 'source-over';
-    if (!this.showLabel) return;
     ctx.font = '600 11px "Segoe UI", sans-serif';
     ctx.textAlign = 'center';
     ctx.fillStyle = `rgba(226,250,255,${0.75 + lv * 0.25})`;

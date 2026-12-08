@@ -22,7 +22,6 @@ function renderState() {
   if (speaker.speaking && mainState !== 'approval') s = 'speaking';
   if (demoCore) s = demoCore;
   core.setState(s);
-  $('core-avatar').classList.toggle('busy', s === 'thinking' || s === 'tool' || s === 'approval');
   const lbl = $('state-label');
   lbl.textContent = STATE_STYLE[s].label;
   const [r, g, b] = STATE_STYLE[s].color;
@@ -648,16 +647,6 @@ bridge.onEvent((ev: HudEvent) => {
 bridge.getSettings().then((s) => { settings = s; syncSettings(); });
 bridge.rendererReady();
 renderState();
-
-// ---------------------------------------------------------------- Sammy's portrait in the core
-{
-  const wrap = $('core-wrap'), av = $<HTMLImageElement>('core-avatar');
-  const fit = () => { const d = Math.round(Math.min(wrap.clientWidth, wrap.clientHeight) * 0.27 * 2 * 0.62); av.style.width = av.style.height = d + 'px'; };
-  new ResizeObserver(fit).observe(wrap); fit();
-  av.classList.toggle('off', localStorage.getItem('sammi.coreAvatar') === 'off');
-  core.showLabel = av.classList.contains('off');
-  wrap.addEventListener('dblclick', () => { const off = !av.classList.contains('off'); av.classList.toggle('off', off); core.showLabel = off; localStorage.setItem('sammi.coreAvatar', off ? 'off' : 'on'); toast(off ? 'Portrait hidden — double-click to bring her back' : 'Portrait on'); });
-}
 
 // ---------------------------------------------------------------- memory controls
 async function showMemories() {
