@@ -17,7 +17,9 @@ param(
   [switch]$CalibrateOnly,
   [switch]$Json,
   [switch]$SkipVerify,
-  [switch]$NoPause
+  [switch]$NoPause,
+  # answer "yes" to the download-size confirmation (the HUD and the installer ask first, then pass -Yes)
+  [switch]$Yes
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -66,8 +68,20 @@ if ($vendor -eq 'none') {
 $ramGB = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB, 1)
 $freeGB = 0
 try { $drv = (Split-Path -Qualifier $InstallDir).TrimEnd(':'); $freeGB = [math]::Round((Get-PSDrive $drv).Free / 1GB, 1) } catch {}
+$osName = ''; $cpuName = ''; $cores = 0; $driver = ''; $cuda = ''
+try { $os = Get-CimInstance Win32_OperatingSystem; $osName = "$($os.Caption) $($os.Version)" } catch {}
+try { $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1; $cpuName = "$($cpu.Name)".Trim(); $cores = [int]$cpu.NumberOfLogicalProcessors } catch {}
+if ($vendor -eq 'nvidia' -and $smi) {
+  try { $driver = "$(& $smi --query-gpu=driver_version --format=csv,noheader 2>$null | Select-Object -First 1)".Trim() } catch {}
+  try { $hdr = (& $smi 2>$null | Out-String); if ($hdr -match 'CUDA (?:UMD )?Version:\s*([\d.]+)') { $cuda = $Matches[1] } } catch {}
+}
+Info ("OS  : {0}" -f $osName)
+Info ("CPU : {0} ({1} threads)" -f $cpuName, $cores)
 Info ("GPU : {0} ({1}, {2} GB VRAM)" -f ($(if ($gpuName) { $gpuName } else { 'none detected' })), $vendor, [math]::Round($vramMB / 1024, 1))
+if ($vendor -eq 'nvidia') { Info ("CUDA: driver {0}, supports CUDA {1}" -f $(if ($driver) { $driver } else { '?' }), $(if ($cuda) { $cuda } else { '?' })) }
 Info ("RAM : {0} GB    Free space on install drive: {1} GB" -f $ramGB, $freeGB)
+if ($osName -and $osName -notmatch 'Windows 1[01]') { Warn 'Windows 10 or 11 (64-bit) is required for the ComfyUI portable build.' }
+if ($vendor -eq 'nvidia' -and $cuda -and [version]$cuda -lt [version]'12.1') { Warn "Your NVIDIA driver only supports CUDA $cuda - update the GeForce driver for the current ComfyUI build (it needs CUDA 12.1+)." }
 
 # ------------------------------------------------------------------ 2. calibration
 Step 'Calibrating'
@@ -110,8 +124,14 @@ $cal = [ordered]@{
   args = $flags; url = 'http://127.0.0.1:8188'; checkpoint = $ckpt; model = $useModel
   width = $width; height = $height; steps = $steps; cfg = $cfg; sampler = $sampler; scheduler = $scheduler
   idleUnloadMin = $idle; stopAfterIdleMin = 20; build = $build
+  upscaler = 'RealESRGAN_x4plus.pth'
+  os = $osName; cpu = $cpuName; cudaDriver = $cuda
   installedAt = (Get-Date).ToString('s')
 }
+# Why ComfyUI: on <= 8 GB cards its memory manager (lowvram offloading, tiled VAE / upscaling) is the most robust,
+# and one portable folder needs no system Python. Forge / Automatic1111 are detected and used if already installed.
+$why = switch ($prof) { 'cpu' { 'no supported GPU - ComfyUI runs on the CPU (slow, but it works)' } 'novram' { 'very little VRAM - ComfyUI can run fully offloaded' } 'lowvram' { 'about 4-6 GB VRAM - ComfyUI offloads layers instead of crashing' } default { 'plenty of VRAM - ComfyUI with SDXL for native 1024 px' } }
+Info ("Recommended engine: ComfyUI portable ({0})" -f $why)
 Info ("Profile: {0}   Model: {1} ({2} GB)   {3}x{4}, {5} steps, cfg {6}" -f $prof, $ckpt, $ckptGB, $width, $height, $steps, $cfg)
 Info ("Flags  : {0}" -f ($flags -join ' '))
 Info ("Unload from VRAM after {0} min idle; stop the engine after 20 min idle and when S.A.M.M.I. exits." -f $idle)
@@ -124,6 +144,16 @@ if ($CalibrateOnly) {
 # ------------------------------------------------------------------ 3. install ComfyUI portable
 $needGB = 6 + $ckptGB
 if ($freeGB -gt 0 -and $freeGB -lt $needGB) { Warn ("Only {0} GB free on that drive - about {1} GB is needed. Choose another folder with -InstallDir." -f $freeGB, $needGB); Done 2 }
+# large downloads only with consent: ComfyUI (~2 GB download, ~6 GB unpacked) + model + 64 MB upscaler
+$haveComfy = Test-Path $cal.main
+$dlGB = $(if ($haveComfy) { 0 } else { 2.0 }) + $ckptGB + 0.07
+if (-not $Yes) {
+  if ($Json -or -not [Environment]::UserInteractive) { Warn 'Run again with -Yes to confirm the download.'; Done 3 }
+  Write-Host ("`n    About to download ~{0:N1} GB into {1}" -f $dlGB, $InstallDir) -ForegroundColor White
+  Write-Host ("      ComfyUI portable{0}, {1} ({2} GB), Real-ESRGAN x4 upscaler (64 MB)" -f $(if ($haveComfy) { ' (already installed)' } else { ' (~2 GB)' }), $ckpt, $ckptGB) -ForegroundColor Gray
+  $ans = Read-Host '    Continue? [Y/n]'
+  if ($ans -and $ans -notmatch '^(y|yes)$') { Warn 'Cancelled - nothing was downloaded.'; Done 4 }
+}
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 $dl = Join-Path $InstallDir '_downloads'
 New-Item -ItemType Directory -Force -Path $dl | Out-Null
@@ -170,6 +200,30 @@ else {
   Move-Item ($ckptPath + '.part') $ckptPath -Force
   Ok 'Checkpoint ready'
 }
+# checksum: Hugging Face publishes the SHA-256 of every LFS file
+try {
+  $repo = ($ckptUrl -replace '^https://huggingface.co/([^/]+/[^/]+)/resolve/main/.*$', '$1')
+  $tree = Invoke-RestMethod "https://huggingface.co/api/models/$repo/tree/main" -TimeoutSec 30
+  $want = ($tree | Where-Object { $_.path -eq $ckpt } | Select-Object -First 1).lfs.oid
+  if ($want) {
+    Info 'Verifying checkpoint SHA-256 (about a minute)...'
+    $got = (Get-FileHash $ckptPath -Algorithm SHA256).Hash.ToLower()
+    if ($got -eq $want) { Ok 'Checkpoint checksum verified' } else { Remove-Item $ckptPath -Force; throw "checkpoint checksum mismatch (got $got, expected $want) - the corrupt file was deleted; run setup again" }
+  }
+} catch { if ("$_" -match 'mismatch') { throw } else { Warn "Could not fetch the published checksum ($_) - skipped." } }
+
+# ------------------------------------------------------------------ 4b. AI upscaler (High 2K / Ultra 4K output)
+$upDir = Join-Path $root 'ComfyUI\models\upscale_models'
+New-Item -ItemType Directory -Force -Path $upDir | Out-Null
+$upPath = Join-Path $upDir 'RealESRGAN_x4plus.pth'
+$upSha = '4fa0d38905f75ac06eb49a7951b426670021be3018265fd191d2125df9d682f1'   # official v0.1.0 release asset
+if ((Test-Path $upPath) -and ((Get-FileHash $upPath -Algorithm SHA256).Hash.ToLower() -eq $upSha)) { Ok 'Real-ESRGAN x4 upscaler already present' }
+else {
+  Step 'Downloading the Real-ESRGAN x4 upscaler (64 MB, for 2K / 4K images)'
+  Fetch 'https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth' ($upPath + '.part')
+  if ((Get-FileHash ($upPath + '.part') -Algorithm SHA256).Hash.ToLower() -ne $upSha) { Remove-Item ($upPath + '.part') -Force; Warn 'Upscaler checksum mismatch - skipped (images above native size will use Lanczos).' }
+  else { Move-Item ($upPath + '.part') $upPath -Force; Ok 'Upscaler ready (checksum verified)' }
+}
 
 # ------------------------------------------------------------------ 5. register with S.A.M.M.I.
 $manifest = Join-Path $InstallDir 'sammi-engine.json'
@@ -191,6 +245,31 @@ if (-not $SkipVerify) {
     $dev = $s.devices | Select-Object -First 1
     Ok ("ComfyUI is up ({0}, {1} MB VRAM free)" -f $dev.name, [math]::Round($dev.vram_free / 1MB))
     try { $ck = (Invoke-RestMethod 'http://127.0.0.1:8188/object_info/CheckpointLoaderSimple' -TimeoutSec 10).CheckpointLoaderSimple.input.required.ckpt_name[0]; Ok ("Checkpoints: {0}" -f ($ck -join ', ')) } catch {}
+    # a real test image at the calibrated size proves the GPU, model and VAE all work together
+    Info ("Rendering a test image ({0}x{1}, 8 steps)..." -f $width, $height)
+    $g = @{
+      '4' = @{ class_type = 'CheckpointLoaderSimple'; inputs = @{ ckpt_name = $ckpt } }
+      '5' = @{ class_type = 'EmptyLatentImage'; inputs = @{ width = $width; height = $height; batch_size = 1 } }
+      '6' = @{ class_type = 'CLIPTextEncode'; inputs = @{ text = 'a lighthouse on a cliff at sunset, detailed'; clip = @('4', 1) } }
+      '7' = @{ class_type = 'CLIPTextEncode'; inputs = @{ text = 'blurry'; clip = @('4', 1) } }
+      '3' = @{ class_type = 'KSampler'; inputs = @{ seed = 1; steps = 8; cfg = $cfg; sampler_name = $sampler; scheduler = $scheduler; denoise = 1; model = @('4', 0); positive = @('6', 0); negative = @('7', 0); latent_image = @('5', 0) } }
+      '8' = @{ class_type = 'VAEDecode'; inputs = @{ samples = @('3', 0); vae = @('4', 2) } }
+      '9' = @{ class_type = 'SaveImage'; inputs = @{ filename_prefix = 'SAMMI_setup_test'; images = @('8', 0) } }
+    }
+    try {
+      $t0 = Get-Date
+      $q = Invoke-RestMethod 'http://127.0.0.1:8188/prompt' -Method Post -ContentType 'application/json' -Body (@{ prompt = $g; client_id = 'sammi-setup' } | ConvertTo-Json -Depth 10) -TimeoutSec 30
+      $done = $false
+      for ($i = 0; $i -lt 150 -and -not $done; $i++) {
+        Start-Sleep 2
+        $h = Invoke-RestMethod ("http://127.0.0.1:8188/history/{0}" -f $q.prompt_id) -TimeoutSec 5
+        $e = $h.($q.prompt_id)
+        if ($e -and $e.outputs.'9'.images) { $done = $true; $f = $e.outputs.'9'.images[0].filename; Ok ("Test image rendered in {0:N0} s ({1})" -f ((Get-Date) - $t0).TotalSeconds, $f); $cal.testImageSeconds = [math]::Round(((Get-Date) - $t0).TotalSeconds) }
+        elseif ($e -and $e.status.status_str -eq 'error') { Warn 'The test render failed - see the ComfyUI log.'; break }
+      }
+      if (-not $done) { Warn 'The test render did not finish in 5 minutes.' }
+      else { [IO.File]::WriteAllText($manifest, ($cal | ConvertTo-Json -Depth 5), (New-Object Text.UTF8Encoding $false)) }
+    } catch { Warn "Test render skipped: $_" }
   } else { Warn "ComfyUI did not answer in 3 minutes - see $log. S.A.M.M.I. will retry when you ask for an image." }
   try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; & taskkill /T /F /PID $p.Id 2>$null | Out-Null } catch {}
 }

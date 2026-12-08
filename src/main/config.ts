@@ -1,4 +1,5 @@
 import * as fs from 'fs';
+import * as path from 'path';
 import { paths, ensureDir } from './paths';
 import type { ProviderId } from '../shared/types';
 import * as crypto from 'crypto';
@@ -87,6 +88,14 @@ export interface MediaSettings {
   freeOnline: boolean;
   /** Where Setup-ImageEngine.ps1 installed the local engine ('' = default Engines folder, plus C:\ and H:\ scan). */
   localEngineDir: string;
+  /** Delivered resolution, identical in Offline / Hybrid / Online: draft (native) · standard 1024 · high 2048 · ultra 4K. */
+  quality: 'draft' | 'standard' | 'high' | 'ultra';
+  /** Default aspect ratio "W:H" when a request does not name one. */
+  aspect: string;
+  /** Opt-in mature mode (adult fashion, swimwear, lingerie, boudoir-style art of fictional adults) — local engine only, never explicit. */
+  mature: boolean;
+  /** ISO time the user confirmed they are 18+ when turning mature mode on. */
+  matureConfirmedAt: string;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -130,6 +139,7 @@ export const DEFAULT_SETTINGS: Settings = {
     negativePrompt: 'blurry, low quality, distorted, watermark, text artifacts',
     style: '', width: 1024, height: 1024, steps: 25, videoSeconds: 5,
     autoStartLocal: true, freeOnline: true, localEngineDir: '',
+    quality: 'standard', aspect: '1:1', mature: false, matureConfirmedAt: '',
   },
   remote: { enabled: false, port: 47825, key: '', allowApprovals: true },
   firstRunDone: false,
@@ -202,11 +212,63 @@ export function loadEnv(): Record<string, string> {
 export type KeyName = 'GEMINI_API_KEY' | 'OPENAI_API_KEY' | 'BRAVE_API_KEY' | 'STABILITY_API_KEY' | 'FAL_KEY' | 'REPLICATE_API_TOKEN' | 'LUMA_API_KEY' | 'RUNWAYML_API_SECRET' | 'ELEVENLABS_API_KEY';
 export const MEDIA_KEYS: Record<string, KeyName> = { openai: 'OPENAI_API_KEY', gemini: 'GEMINI_API_KEY', stability: 'STABILITY_API_KEY', fal: 'FAL_KEY', replicate: 'REPLICATE_API_TOKEN', luma: 'LUMA_API_KEY', runway: 'RUNWAYML_API_SECRET' };
 
+// ---------- encrypted key store: Windows DPAPI via Electron safeStorage (config/secrets.dat) ----------
+// Keys typed into the HUD are encrypted for the current Windows user; a plain .env still works as a
+// read-only fallback (developer setups, tests), and is migrated into the encrypted store at startup.
+type Crypt = { enc: (s: string) => Buffer; dec: (b: Buffer) => string };
+function crypt(): Crypt | null {
+  try {
+    const { safeStorage } = require('electron');
+    if (safeStorage?.isEncryptionAvailable?.()) return { enc: (s) => safeStorage.encryptString(s), dec: (b) => safeStorage.decryptString(b) };
+  } catch { /* not running inside Electron */ }
+  return null;
+}
+const secretsFile = () => path.join(paths.config, 'secrets.dat');
+let secretsCache: Record<string, string> | null = null;
+function loadSecrets(): Record<string, string> {
+  if (secretsCache) return secretsCache;
+  const c = crypt();
+  if (!c || !fs.existsSync(secretsFile())) return {};
+  try { secretsCache = JSON.parse(c.dec(fs.readFileSync(secretsFile()))); } catch { secretsCache = {}; }
+  return secretsCache!;
+}
+function saveSecrets(o: Record<string, string>) {
+  const c = crypt();
+  if (!c) throw new Error('encrypted storage unavailable');
+  fs.mkdirSync(paths.config, { recursive: true });
+  fs.writeFileSync(secretsFile(), c.enc(JSON.stringify(o)));
+  secretsCache = { ...o };
+}
+/** True when keys are stored encrypted (DPAPI) rather than in a plain-text .env. */
+export function keysEncrypted() { return !!crypt(); }
+
+/** Move API keys from a plain .env into the encrypted store (other .env lines are kept). Returns how many moved. */
+export function migrateEnvKeys(): number {
+  if (!crypt() || !fs.existsSync(paths.envFile)) return 0;
+  const names = new Set<string>(['GEMINI_API_KEY', 'OPENAI_API_KEY', 'BRAVE_API_KEY', 'STABILITY_API_KEY', 'FAL_KEY', 'REPLICATE_API_TOKEN', 'LUMA_API_KEY', 'RUNWAYML_API_SECRET', 'ELEVENLABS_API_KEY']);
+  const env = loadEnv();
+  const moving = Object.entries(env).filter(([k, v]) => names.has(k) && v);
+  if (!moving.length) return 0;
+  const s = { ...loadSecrets() };
+  for (const [k, v] of moving) s[k] = v;
+  saveSecrets(s);
+  const kept = fs.readFileSync(paths.envFile, 'utf8').split(/\r?\n/).filter((l) => { const m = l.match(/^\s*([A-Z0-9_]+)\s*=/); return !(m && names.has(m[1])); });
+  fs.writeFileSync(paths.envFile, kept.join('\n'), 'utf8');
+  return moving.length;
+}
+
 export function getKey(name: KeyName): string {
-  return process.env[name] || loadEnv()[name] || '';
+  return process.env[name] || loadSecrets()[name] || loadEnv()[name] || '';
 }
 
 export function setEnvKey(name: string, value: string) {
+  if (crypt()) {
+    const s = { ...loadSecrets() };
+    if (value) s[name] = value; else delete s[name];
+    saveSecrets(s);
+    if (value) process.env[name] = value; else delete process.env[name];
+    return;
+  }
   let text = '';
   try { text = fs.readFileSync(paths.envFile, 'utf8'); } catch { /* new */ }
   const re = new RegExp(`^${name}=.*$`, 'm');

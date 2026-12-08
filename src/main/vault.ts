@@ -203,3 +203,48 @@ export function archiveNote(rel: string) {
   fs.renameSync(full, target);
   return path.relative(vaultRoot(), target).replace(/\\/g, '/');
 }
+
+// ---------------- Memory control (inspect / forget / export) ----------------
+export interface MemoryFact { note: string; line: number; text: string }
+
+/** Everything S.A.M.M.I. remembers about the user: one entry per bullet in vault/preferences/*.md. */
+export function listMemories(): MemoryFact[] {
+  const out: MemoryFact[] = [];
+  for (const rel of listNotes().filter((n) => n.startsWith('preferences/'))) {
+    const lines = fs.readFileSync(path.join(vaultRoot(), rel), 'utf8').split(/\r?\n/);
+    lines.forEach((l, i) => {
+      const m = l.match(/^\s*[-*]\s+(?:[^—]*—\s+)?(.+)$/);
+      if (m && m[1].trim()) out.push({ note: rel, line: i, text: m[1].trim() });
+    });
+  }
+  return out;
+}
+
+/**
+ * Forget facts that mention `query` (case-insensitive). Reversible: the removed lines are appended to
+ * archive/forgotten-<date>.md, so nothing is truly lost unless the user deletes that file.
+ */
+export function forgetMemories(query: string): { removed: MemoryFact[]; archive: string | null } {
+  const q = query.trim().toLowerCase();
+  if (q !== '*' && q.length < 2) return { removed: [], archive: null };
+  const all = q === '*' ? listMemories() : listMemories().filter((f) => f.text.toLowerCase().includes(q) || path.basename(f.note, '.md').toLowerCase() === q);
+  if (!all.length) return { removed: [], archive: null };
+  const byNote = new Map<string, Set<number>>();
+  for (const f of all) { if (!byNote.has(f.note)) byNote.set(f.note, new Set()); byNote.get(f.note)!.add(f.line); }
+  for (const [rel, idx] of byNote) {
+    const full = path.join(vaultRoot(), rel);
+    const lines = fs.readFileSync(full, 'utf8').split(/\r?\n/);
+    fs.writeFileSync(full, lines.filter((_, i) => !idx.has(i)).join('\n'), 'utf8');
+  }
+  const day = new Date().toISOString().slice(0, 10);
+  const archRel = `archive/forgotten-${day}.md`;
+  const arch = path.join(vaultRoot(), archRel);
+  ensureDir(path.dirname(arch));
+  fs.appendFileSync(arch, `\n## Forgotten ${new Date().toLocaleString()} (query: "${query}")\n` + all.map((f) => `- [${f.note}] ${f.text}`).join('\n') + '\n', 'utf8');
+  return { removed: all, archive: archRel };
+}
+
+/** Plain-text summary of the user's preferences, for the phone and for prompts. */
+export function memoryDigest(max = 2500): string {
+  return listMemories().map((f) => `- ${f.text}`).join('\n').slice(0, max);
+}

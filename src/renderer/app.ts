@@ -22,6 +22,7 @@ function renderState() {
   if (speaker.speaking && mainState !== 'approval') s = 'speaking';
   if (demoCore) s = demoCore;
   core.setState(s);
+  $('core-avatar').classList.toggle('busy', s === 'thinking' || s === 'tool' || s === 'approval');
   const lbl = $('state-label');
   lbl.textContent = STATE_STYLE[s].label;
   const [r, g, b] = STATE_STYLE[s].color;
@@ -127,7 +128,7 @@ function renderEntry(el: HTMLElement, e: Partial<LogEntry> & { kind: string }) {
   const status = e.status ? `<span class="badge ${e.status}">${e.status.toUpperCase()}</span>` : '';
   const dur = e.durationMs ? `<span class="ml-auto normal-case tracking-normal text-slate-600">${(e.durationMs / 1000).toFixed(2)}s</span>` : '';
   const time = new Date(e.ts ?? Date.now()).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-  const head = `<div class="meta"><span>${KIND_LABEL[e.kind] ?? e.kind}${e.tool ? ' · ' + esc(e.tool) : ''}</span>${status}<span class="text-slate-600">${time}</span>${dur}</div>`;
+  const head = `<div class="meta"><span>${e.kind === 'assistant' ? '<img class="avatar-xs" src="../../assets/character/sammi-avatar.png" alt="" />' : ''}${KIND_LABEL[e.kind] ?? e.kind}${e.tool ? ' · ' + esc(e.tool) : ''}</span>${status}<span class="text-slate-600">${time}</span>${dur}</div>`;
   if (e.media) {
     el.innerHTML = head + `<div class="body text-[12px] text-slate-300">“${esc(e.media.prompt)}”</div>` + mediaCard(e.media);
     el.className = 'log-item media';
@@ -374,6 +375,10 @@ function syncSettings() {
   $('engine-cal').textContent = cal ? `${cal.gpu} · ${(cal.vramMB / 1024).toFixed(1)} GB VRAM · ${cal.ramGB} GB RAM → ${cal.profile} profile · ${cal.checkpoint.replace(/\.safetensors$/, '')} · ${cal.width}px · ${cal.steps} steps · ${cal.flags.filter((f) => /vram|fp16|cpu|smart/.test(f)).join(' ')}` : 'Detecting GPU…';
   const ta = $('tg-autostart'); ta.classList.toggle('on', s.media.autoStartLocal); ta.querySelector('span')!.textContent = s.media.autoStartLocal ? 'On' : 'Off';
   const tf = $('tg-freeonline'); tf.classList.toggle('on', s.media.freeOnline); tf.querySelector('span')!.textContent = s.media.freeOnline ? 'On' : 'Off';
+  $<HTMLSelectElement>('set-quality').value = s.media.quality ?? 'standard';
+  $<HTMLSelectElement>('set-aspect').value = s.media.aspect ?? '1:1';
+  const tm = $('tg-mature'); tm.classList.toggle('on', !!s.media.mature); tm.querySelector('span')!.textContent = s.media.mature ? 'On' : 'Off';
+  $('mature-note').textContent = s.media.mature ? `on since ${s.media.matureConfirmedAt ? new Date(s.media.matureConfirmedAt).toLocaleDateString() : 'now'} · local engine only` : 'adults only · local engine only';
   val('set-name', s.userName); val('set-address', s.addressAs); val('set-location', s.location);
   // voice tab
   $('voice-status').textContent = (s.voiceInstalled ? (s.sttOnline ? 'Whisper ● running' : 'Whisper ● installed') : 'Whisper ○ missing') + ' · ' + ({ missing: 'Kokoro ○ missing', off: 'Kokoro ● installed', loading: 'Kokoro … loading', ready: 'Kokoro ● ready', error: 'Kokoro ✕ error' } as Record<string, string>)[s.ttsStatus.kokoro];
@@ -404,8 +409,13 @@ function syncSettings() {
   pc.querySelector('span')!.textContent = `${PROVIDER_LABEL[shown]} · ${s.models[shown] || '—'}`;
   const sc = $('chip-stt');
   const sttOk = s.sttOnline || (s.sttProvider !== 'local' && s.hasKey[s.sttProvider as 'gemini' | 'openai']);
-  sc.className = 'chip ' + (sttOk ? 'ok' : 'warn');
-  sc.querySelector('span')!.textContent = sttOk ? 'Voice ready' : 'Voice loading…';
+  // honest status: listening needs a loaded recogniser; speaking is confirmed once an engine has produced audio
+  const ttsLabel: Record<string, string> = { edge: 'Microsoft Neural', kokoro: 'Kokoro (offline)', openai: 'OpenAI', elevenlabs: 'ElevenLabs', system: 'Windows voice' };
+  const speak = s.ttsEngine ? ttsLabel[s.ttsEngine] ?? s.ttsEngine : 'not tested yet';
+  sc.className = 'chip ' + (s.sttError ? 'bad' : sttOk ? 'ok' : 'warn');
+  sc.querySelector('span')!.textContent = s.sttError ? 'Voice error' : sttOk ? 'Voice ready' : 'Voice loading…';
+  sc.title = `Listening: ${s.sttError ? 'failed — ' + s.sttError : sttOk ? (s.sttProvider === 'local' ? 'Whisper loaded' : s.sttProvider) : 'Whisper still loading (≈30–60 s on first start)'}
+Speaking: ${speak}${s.ttsError && s.ttsEngine === 'system' ? ' — ' + s.ttsError : ''}`;
   document.querySelectorAll<HTMLButtonElement>('#seg-provider button').forEach((b) => b.classList.toggle('active', b.dataset.v === s.provider));
   opt($('m-ollama'), s.availableModels.ollama, s.models.ollama);
   opt($('m-gemini'), s.availableModels.gemini.length ? s.availableModels.gemini : ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'], s.models.gemini);
@@ -464,11 +474,29 @@ $('mkey-save').addEventListener('click', async (e) => {
   settings = await bridge.setApiKey(p, inp.value.trim()); inp.value = ''; syncSettings(); toast(`${p} key saved to .env`);
 });
 $('btn-media-folder').addEventListener('click', (e) => { e.preventDefault(); bridge.openMediaFolder(); });
-$('btn-install-engine').addEventListener('click', async (e) => { e.preventDefault(); const r = await bridge.installImageEngine($<HTMLInputElement>('set-enginedir').value.trim()); toast(r.message); });
+$('btn-install-engine').addEventListener('click', async (e) => {
+  e.preventDefault();
+  const dir = $<HTMLInputElement>('set-enginedir').value.trim();
+  const cal = settings?.media.calibration;
+  const model = cal ? `${cal.checkpoint.replace(/\.safetensors$/, '')} (${/xl/i.test(cal.checkpoint) ? '6.9' : '2.1'} GB)` : 'a compact image model (2–7 GB)';
+  const repair = !!settings?.media.localStatus.installed;
+  // large downloads only with explicit consent
+  if (!confirm(`${repair ? 'Re-calibrate / repair' : 'Install'} the local image engine?\n\n• Folder: ${dir || 'default'}\n• Downloads: ${repair ? 'only missing or corrupt files' : `ComfyUI portable (~2 GB, ~6 GB unpacked) + ${model} + Real-ESRGAN upscaler (64 MB)`}\n• Checksums are verified; a test image is rendered at the end.\n\nContinue?`)) return;
+  const r = await bridge.installImageEngine(dir); toast(r.message);
+});
 $('btn-calibrate').addEventListener('click', async (e) => { e.preventDefault(); settings = await bridge.calibrateImageEngine(); syncSettings(); toast(settings.media.calibration ? `Calibrated: ${settings.media.calibration.profile} profile for ${settings.media.calibration.gpu}` : 'No GPU detected — CPU profile'); });
 $<HTMLInputElement>('set-enginedir').addEventListener('change', (e) => mediaPatch({ localEngineDir: (e.target as HTMLInputElement).value.trim() }));
 $('tg-autostart').addEventListener('click', (e) => { e.preventDefault(); mediaPatch({ autoStartLocal: !settings!.media.autoStartLocal }); });
 $('tg-freeonline').addEventListener('click', (e) => { e.preventDefault(); mediaPatch({ freeOnline: !settings!.media.freeOnline }); });
+$<HTMLSelectElement>('set-quality').addEventListener('change', (e) => mediaPatch({ quality: (e.target as HTMLSelectElement).value }));
+$<HTMLSelectElement>('set-aspect').addEventListener('change', (e) => mediaPatch({ aspect: (e.target as HTMLSelectElement).value }));
+$('tg-mature').addEventListener('click', (e) => {
+  e.preventDefault();
+  if (settings!.media.mature) return mediaPatch({ mature: false });
+  // explicit, informed opt-in every time it is switched on
+  if (!confirm('Turn on Mature mode?\n\n• You confirm you are 18 or older.\n• Allows adult fashion / swimwear / lingerie / boudoir-style art of FICTIONAL ADULTS, on your local engine only.\n• Still blocked: nudity and explicit content, anyone who could be under 18, and real people.')) return;
+  mediaPatch({ mature: true, matureConfirmedAt: new Date().toISOString() });
+});
 $<HTMLInputElement>('set-address').addEventListener('change', (e) => applySettings({ addressAs: (e.target as HTMLInputElement).value }));
 
 // ---- voice engine
@@ -620,3 +648,32 @@ bridge.onEvent((ev: HudEvent) => {
 bridge.getSettings().then((s) => { settings = s; syncSettings(); });
 bridge.rendererReady();
 renderState();
+
+// ---------------------------------------------------------------- Sammy's portrait in the core
+{
+  const wrap = $('core-wrap'), av = $<HTMLImageElement>('core-avatar');
+  const fit = () => { const d = Math.round(Math.min(wrap.clientWidth, wrap.clientHeight) * 0.27 * 2 * 0.62); av.style.width = av.style.height = d + 'px'; };
+  new ResizeObserver(fit).observe(wrap); fit();
+  av.classList.toggle('off', localStorage.getItem('sammi.coreAvatar') === 'off');
+  core.showLabel = av.classList.contains('off');
+  wrap.addEventListener('dblclick', () => { const off = !av.classList.contains('off'); av.classList.toggle('off', off); core.showLabel = off; localStorage.setItem('sammi.coreAvatar', off ? 'off' : 'on'); toast(off ? 'Portrait hidden — double-click to bring her back' : 'Portrait on'); });
+}
+
+// ---------------------------------------------------------------- memory controls
+async function showMemories() {
+  const r = await bridge.memoryAction('list');
+  const ul = $('mem-list'); ul.classList.remove('hidden');
+  const facts = r.facts ?? [];
+  $('mem-count').textContent = facts.length ? `${facts.length} remembered fact(s) · say "forget that …" to remove one` : 'nothing remembered yet';
+  ul.innerHTML = facts.length
+    ? facts.map((f) => `<li class="py-0.5">• ${esc(f.text)} <span class="text-slate-600">— ${esc(f.note.replace(/^preferences\//, ''))}</span></li>`).join('')
+    : '<li class="text-slate-500">Nothing yet — tell her "remember that …".</li>';
+}
+$('btn-mem-list').addEventListener('click', (e) => { e.preventDefault(); showMemories(); });
+$('btn-mem-open').addEventListener('click', async (e) => { e.preventDefault(); toast((await bridge.memoryAction('open')).message ?? ''); });
+$('btn-mem-export').addEventListener('click', async (e) => { e.preventDefault(); toast((await bridge.memoryAction('export')).message ?? ''); });
+$('btn-mem-forget').addEventListener('click', async (e) => {
+  e.preventDefault();
+  if (!confirm('Forget everything Sammy remembers about you?\n\nThe facts are moved to vault/archive/forgotten-<date>.md, so you can restore them by hand.')) return;
+  toast((await bridge.memoryAction('forget-all')).message ?? ''); showMemories();
+});

@@ -7,7 +7,7 @@ import * as http from 'http';
 import * as crypto from 'crypto';
 import type { HudEvent, PublicSettings, ProviderId, MediaItem } from '../shared/types';
 import { paths, ensureDir, PACKAGED } from './paths';
-import { loadSettings, updateSettings, setEnvKey, getKey, Settings, MEDIA_KEYS, KeyName } from './config';
+import { loadSettings, updateSettings, setEnvKey, getKey, Settings, MEDIA_KEYS, KeyName, migrateEnvKeys, keysEncrypted } from './config';
 import { PERF, ollamaPolicy, shouldUnload } from './thermal';
 import { resolveProvider, checkInternet, Availability } from './modes';
 import { RemoteServer, lanAddresses } from './remote';
@@ -21,14 +21,14 @@ import { createRegistry } from './tools';
 import { ApprovalGate } from './approval';
 import { Agent } from './agent';
 import { scheduler } from './scheduler';
-import { initVault, writeNote, readNote } from './vault';
+import { initVault, writeNote, readNote, listMemories, forgetMemories, vaultRoot } from './vault';
 import { setEmbedder } from './tools/memory';
 import { stt } from './stt';
 import { ollama, gemini, openai } from './providers';
 import { tts } from './tts';
 import { stripWakeWord } from './lang';
 import { mentionsName, wakeAck, addressTerms } from './persona';
-import { runPS } from './ps';
+import { runPS, psq } from './ps';
 import { runCaptureDemo } from './capture';
 
 const log = createLogger('main');
@@ -147,6 +147,7 @@ const remote: RemoteServer = new RemoteServer({
   resolveMedia: (f) => resolveMediaFile(f),
   speak: (text, lang) => tts.synth(text, lang),
   log: (m) => log.info(m),
+  memory: () => { const s = loadSettings(); return { userName: s.userName, addressAs: s.addressAs, facts: listMemories().map((f) => f.text).slice(0, 80) }; },
   screen: async () => { const img = await captureScreen('monitor'); agent.logEntry({ kind: 'system', text: '📱 Your phone viewed this screen.' }); return img; },
   paired: (ip) => { agent.logEntry({ kind: 'system', text: `📱 Phone paired (${ip}). Its key is saved on the phone — that PIN is used up.` }); refreshPairing(true).catch(() => {}); },
 });
@@ -260,13 +261,14 @@ function publicSettings(): PublicSettings {
     hasKey: { gemini: !!getKey('GEMINI_API_KEY'), openai: !!getKey('OPENAI_API_KEY') },
     sttProvider: s.sttProvider, ttsProvider: s.ttsProvider, ttsVoice: s.ttsVoice, voice: s.voice,
     ttsStatus: { kokoro: tts.kokoroStatus(), openai: !!getKey('OPENAI_API_KEY'), elevenlabs: !!getKey('ELEVENLABS_API_KEY'), order: tts.order('en') }, wakeWord: s.wakeWord, pushToTalk: s.pushToTalk,
-    screenVision: s.screenVision, cameraVision: s.cameraVision, language: s.language, hotkey: s.hotkey, ollamaOnline, sttOnline: stt.ready,
+    screenVision: s.screenVision, cameraVision: s.cameraVision, language: s.language, hotkey: s.hotkey, ollamaOnline, sttOnline: stt.ready, sttError: stt.error, ttsEngine: tts.lastEngine, ttsError: tts.lastError,
     networkMode: s.networkMode, thermalMode: s.thermalMode, internet,
     effectiveProvider: resolveProvider(s.networkMode, s.provider, availability(), 'chat').provider,
     perf: PERF[s.thermalMode], ollamaKeepAlive: s.ollamaKeepAlive, ollamaNumCtx: s.ollamaNumCtx, gpuUnloadTempC: s.gpuUnloadTempC,
     mediaKeys: cloudKeys(),
     media: { engine: m.engine, localImage: m.localImage, comfyUrl: m.comfyUrl, a1111Url: m.a1111Url, cloudImage: m.cloudImage, cloudVideo: m.cloudVideo, negativePrompt: m.negativePrompt, style: m.style, width: m.width, height: m.height, videoSeconds: m.videoSeconds, localStatus: mediaStatus,
       autoStartLocal: m.autoStartLocal, freeOnline: m.freeOnline, localEngineDir: m.localEngineDir, defaultEngineDir: paths.engines, installing: engineInstalling,
+      quality: m.quality, aspect: m.aspect, mature: m.mature, matureConfirmedAt: m.matureConfirmedAt,
       calibration: engineCal ? { gpu: engineCal.gpu, vramMB: engineCal.vramMB, ramGB: engineCal.ramGB, profile: engineCal.profile, checkpoint: engineCal.checkpoint, width: engineCal.width, height: engineCal.height, steps: engineCal.steps, flags: engineCal.flags } : null },
     remote: { enabled: s.remote.enabled, port: s.remote.port, key: s.remote.key, allowApprovals: s.remote.allowApprovals, addresses: lanAddresses(), pin: remote.pin?.pin, pinExpiresAt: remote.pin?.expiresAt, qr: pairQr },
     userName: s.userName, addressAs: s.addressAs, location: s.location,
@@ -425,6 +427,19 @@ function registerIpc() {
   ipcMain.handle('refresh-models', async () => { await refreshModels(); return publicSettings(); });
   ipcMain.handle('calibrate-image-engine', async () => { await calibrateEngine(); imageEngine.installs(true); mediaStatus = await localStatus(); return publicSettings(); });
   ipcMain.handle('new-pairing-pin', async () => { await refreshPairing(true); return publicSettings(); });
+  ipcMain.handle('memory-action', async (_e, action: 'list' | 'open' | 'export' | 'forget-all') => {
+    if (action === 'list') return { ok: true, facts: listMemories().map((f) => ({ text: f.text, note: f.note })) };
+    if (action === 'open') { await shell.openPath(vaultRoot()); return { ok: true, message: 'Opened the memory vault' }; }
+    if (action === 'export') {
+      const dest = path.join(app.getPath('documents'), `S.A.M.M.I-memory-${new Date().toISOString().slice(0, 10)}.zip`);
+      await runPS(`Compress-Archive -Path ${psq(path.join(vaultRoot(), '*'))} -DestinationPath ${psq(dest)} -Force`);
+      log.info('memory exported to ' + dest);
+      shell.showItemInFolder(dest);
+      return { ok: true, message: 'Memory exported to ' + dest };
+    }
+    if (action === 'forget-all') { const r = forgetMemories('*'); log.info(`AUDIT memory: forgot ${r.removed.length} fact(s) from the HUD`); return { ok: true, message: r.removed.length ? `Forgot ${r.removed.length} fact(s) — a copy is in vault/${r.archive}` : 'Nothing was remembered yet' }; }
+    return { ok: false, message: 'unknown action' };
+  });
   ipcMain.handle('install-image-engine', async (_e, dir?: string) => {
     const script = path.join(paths.scripts, 'Setup-ImageEngine.ps1');
     if (!fs.existsSync(script)) return { ok: false, message: 'Setup-ImageEngine.ps1 not found.' };
@@ -433,7 +448,7 @@ function registerIpc() {
     updateSettings({ media: { ...loadSettings().media, localEngineDir: target } });
     engineInstalling = true; emit({ type: 'settings', payload: publicSettings() });
     agent.logEntry({ kind: 'system', text: `🎨 Installing the local image engine (ComfyUI, calibrated for ${engineCal?.gpu ?? 'your GPU'}) into ${target} — about 4 GB; progress shows in the setup window.` });
-    const child = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, '-InstallDir', target], { windowsHide: false, detached: false, stdio: 'ignore' });
+    const child = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, '-InstallDir', target, '-Yes'], { windowsHide: false, detached: false, stdio: 'ignore' });
     child.on('exit', async () => {
       engineInstalling = false; imageEngine.installs(true); mediaStatus = await localStatus().catch(() => mediaStatus);
       agent.logEntry({ kind: 'system', text: mediaStatus.installed ? '🎨 Local image engine installed and registered — it starts automatically when you ask for an image, and unloads from the GPU when idle.' : '🎨 The image engine setup closed before finishing — run it again any time from Settings → Media Studio.' });
@@ -456,6 +471,16 @@ async function applySettingsPatch(patch: Partial<Settings>): Promise<PublicSetti
   if (clean.networkMode && !['offline', 'online', 'hybrid'].includes(clean.networkMode)) delete clean.networkMode;
   if (clean.thermalMode && !['cool', 'balanced', 'performance'].includes(clean.thermalMode)) delete clean.thermalMode;
   const before = loadSettings();
+  if (clean.media) {
+    const md = clean.media;
+    if (md.quality && !['draft', 'standard', 'high', 'ultra'].includes(md.quality)) delete md.quality;
+    if (md.aspect && !/^\d+(\.\d+)?:\d+(\.\d+)?$/.test(md.aspect)) delete md.aspect;
+    // mature mode: only via the HUD's explicit 18+ confirmation, always audit-logged
+    if (md.mature === true && !before.media.mature) {
+      if (!md.matureConfirmedAt) delete md.mature;
+      else { md.matureConfirmedAt = new Date().toISOString(); log.info('AUDIT mature mode ENABLED by the user (18+ confirmed in the HUD)'); }
+    } else if (md.mature === false && before.media.mature) log.info('AUDIT mature mode disabled');
+  }
   const prev = { hotkey: before.hotkey, thermal: before.thermalMode, mode: before.networkMode, remote: JSON.stringify(before.remote) };
   updateSettings(clean);
   const now = loadSettings();
@@ -550,6 +575,7 @@ process.on('unhandledRejection', (e) => log.error('unhandledRejection', e));
 app.whenReady().then(async () => {
   log.info(`S.A.M.M.I. ${VERSION} starting (pid ${process.pid}) capture=${CAPTURE_MODE}`);
   initVault();
+  try { const moved = migrateEnvKeys(); log.info(`API keys: ${keysEncrypted() ? 'encrypted with Windows DPAPI' : 'plain .env (encryption unavailable)'}${moved ? ` — moved ${moved} key(s) out of .env` : ''}`); } catch (e) { log.warn('key migration failed: ' + (e as Error).message); }
   loadSettings();
   saveProfileNote();
   imageEngine.log = (m) => log.info(m);
@@ -608,6 +634,7 @@ app.whenReady().then(async () => {
   });
   scheduler.on('brief', () => agent.handle('Give me my daily brief: today\'s weather, my PC health, any pending reminders, and recent system errors. Keep it short.', 'typed'));
 
+  stt.onChange = tts.onChange = () => emit({ type: 'settings', payload: publicSettings() });
   stt.start();
   tts.online = () => internet;
   if (tts.order('en')[0] === 'kokoro') tts.ensureKokoro().catch(() => {}); // offline voice first → warm it up now

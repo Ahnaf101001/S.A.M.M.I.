@@ -86,7 +86,7 @@ describe('media studio helpers', () => {
     for (const n of ['generate_image', 'generate_video', 'media_gallery']) assert.ok(reg.get(n), n);
     const a: any = { prompt: 'a fox' };
     reg.validate('generate_image', a);
-    assert.throws(() => reg.validate('generate_image', { prompt: 'a fox', aspect: '2:1' }), /Invalid/);
+    assert.throws(() => reg.validate('generate_image', { prompt: 'a fox', aspect: 'wide' }), /Invalid/);
     assert.throws(() => reg.validate('generate_video', { prompt: 'a fox', seconds: 99 }), /Invalid/);
   });
 });

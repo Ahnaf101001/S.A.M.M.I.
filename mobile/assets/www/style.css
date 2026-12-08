@@ -8,6 +8,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
 
 .top { display: flex; align-items: center; gap: 10px; height: 54px; padding: 0 14px; border-bottom: 1px solid rgba(var(--cy), .12); flex-shrink: 0; }
 .logo { width: 26px; height: 26px; border-radius: 50%; background: radial-gradient(circle, rgba(var(--cy), .9) 0 18%, transparent 19% 38%, rgba(var(--cy), .7) 39% 43%, transparent 44% 60%, rgba(var(--cy), .35) 61% 64%, transparent 65%); box-shadow: 0 0 16px rgba(var(--cy), .45); }
+.logo.avatar { background: none; object-fit: cover; box-shadow: 0 0 0 1.5px rgba(var(--cy), .7), 0 0 14px rgba(var(--cy), .35); }
 .brand { letter-spacing: .4em; font-weight: 600; font-size: 14px; color: #cffafe; }
 .chip { margin-left: auto; display: flex; align-items: center; gap: 6px; height: 28px; padding: 0 12px; border-radius: 99px; border: 1px solid rgba(148,163,184,.3); background: #0b1324; font-size: 11px; }
 .chip i { width: 7px; height: 7px; border-radius: 50%; background: #64748b; }

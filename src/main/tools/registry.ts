@@ -20,6 +20,8 @@ export interface ToolContext {
   media?: (item: MediaItem) => void;
   /** Language of the current request (for in-character tool replies). */
   lang?: 'en' | 'bn';
+  /** The user's own words for this request (tools read hints like "in 4K" from it). */
+  userText?: string;
   signal?: AbortSignal;
 }
 

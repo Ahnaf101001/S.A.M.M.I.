@@ -5,7 +5,8 @@ import * as os from 'os';
 import * as path from 'path';
 import { spawn } from 'child_process';
 import type { ImageRequest, VideoRequest, MediaResult } from './common';
-import { poll, extFromMime, sizeFor, aspectOf } from './common';
+import { poll, extFromMime, sizeFor, aspectOf, ASPECTS } from './common';
+import { ratioOf, planLocal, nativeBase, LocalPlan } from './quality';
 
 const trim = (u: string) => u.replace(/\/+$/, '');
 
@@ -18,10 +19,18 @@ export async function a1111Available(url: string): Promise<boolean> {
 }
 
 // ------------------------------------------------------------------ ComfyUI
+/** A ComfyUI combo input's choices: old format [[...choices], {...}], new format ["COMBO", { options: [...] }]. */
+export function comboOptions(spec: any): string[] {
+  if (!Array.isArray(spec)) return [];
+  if (Array.isArray(spec[0])) return spec[0].filter((x: unknown) => typeof x === 'string');
+  const opts = spec[1]?.options;
+  return Array.isArray(opts) ? opts.filter((x: unknown) => typeof x === 'string') : [];
+}
+
 export async function comfyCheckpoints(url: string): Promise<string[]> {
   try {
     const j: any = await (await fetch(trim(url) + '/object_info/CheckpointLoaderSimple', { signal: AbortSignal.timeout(4000) })).json();
-    return j?.CheckpointLoaderSimple?.input?.required?.ckpt_name?.[0] ?? [];
+    return comboOptions(j?.CheckpointLoaderSimple?.input?.required?.ckpt_name);
   } catch { return []; }
 }
 
@@ -87,23 +96,118 @@ async function comfyRun(url: string, graph: any, prefer: 'image' | 'video', time
   return { buf: Buffer.from(await v.arrayBuffer()), ext: path.extname(out.filename).slice(1) || extFromMime(v.headers.get('content-type'), prefer === 'video' ? 'mp4' : 'png') };
 }
 
-export async function comfyImage(url: string, r: ImageRequest, opts: { checkpoint?: string; workflowFile?: string; tune?: SamplerTune; signal?: AbortSignal; onTick?: (s: number) => void }): Promise<MediaResult> {
-  let graph: any;
-  let label: string;
-  if (opts.workflowFile) {
-    graph = fillWorkflow(JSON.parse(fs.readFileSync(opts.workflowFile, 'utf8')), { prompt: r.prompt, negative: r.negative, seed: r.seed, width: r.width, height: r.height, steps: r.steps });
-    label = 'ComfyUI · ' + path.basename(opts.workflowFile);
-  } else {
-    const ckpts = await comfyCheckpoints(url);
-    const ckpt = opts.checkpoint && ckpts.includes(opts.checkpoint) ? opts.checkpoint : ckpts[0];
-    if (!ckpt) throw new Error('ComfyUI has no checkpoints. Put a model (e.g. sd_xl_base_1.0.safetensors) in ComfyUI/models/checkpoints, or set a custom workflow in Settings → Media.');
-    // SD 1.5-class checkpoints are trained at 512 px; SDXL/Flux at 1024 px.
-    if (!/xl|sdxl|pony|illustrious|flux|sd3/i.test(ckpt) && r.width * r.height > 768 * 768) r = { ...r, ...sizeFor(aspectOf(r.width, r.height), 512) };
-    graph = comfyTxt2ImgGraph(ckpt, r, opts.tune);
-    label = 'ComfyUI · ' + ckpt.replace(/\.(safetensors|ckpt)$/i, '');
+/** Upscale models ComfyUI can see (models/upscale_models). */
+export async function comfyUpscalers(url: string): Promise<string[]> {
+  try {
+    const j: any = await (await fetch(trim(url) + '/object_info/UpscaleModelLoader', { signal: AbortSignal.timeout(4000) })).json();
+    return comboOptions(j?.UpscaleModelLoader?.input?.required?.model_name);
+  } catch { return []; }
+}
+
+/** Prefer a general-purpose 4× ESRGAN model. */
+export function pickUpscaler(list: string[]): string | undefined {
+  return list.find((m) => /realesrgan_x4plus\.|x4plus\.pth/i.test(m)) ?? list.find((m) => /4x|x4/i.test(m)) ?? list[0];
+}
+
+/**
+ * Full local pipeline in one ComfyUI job: base pass → optional hires-fix pass (latent ×1.5, denoise 0.45)
+ * → optional 4× model upscale (tiled internally by ComfyUI) → exact Lanczos resize to the target → save.
+ * Node ids 5 (latent) and 6 (positive prompt) are stable for callers/tests.
+ */
+export function comfyPipelineGraph(ckpt: string, r: ImageRequest, plan: LocalPlan, o: { tune?: SamplerTune; upscaler?: string }) {
+  const sdxl = /xl|sdxl|pony|illustrious/i.test(ckpt);
+  const tune = o.tune ?? {};
+  const g: Record<string, any> = {
+    '4': { class_type: 'CheckpointLoaderSimple', inputs: { ckpt_name: ckpt } },
+    '5': { class_type: 'EmptyLatentImage', inputs: { width: plan.base.width, height: plan.base.height, batch_size: 1 } },
+    '6': { class_type: 'CLIPTextEncode', inputs: { text: r.prompt, clip: ['4', 1] } },
+    '7': { class_type: 'CLIPTextEncode', inputs: { text: r.negative, clip: ['4', 1] } },
+    '3': { class_type: 'KSampler', inputs: { seed: r.seed, steps: r.steps, cfg: tune.cfg ?? (sdxl ? 6 : 7), sampler_name: tune.sampler ?? 'euler_ancestral', scheduler: tune.scheduler ?? 'normal', denoise: 1, model: ['4', 0], positive: ['6', 0], negative: ['7', 0], latent_image: ['5', 0] } },
+  };
+  let latent: [string, number] = ['3', 0];
+  if (plan.hires > 1) {
+    g['10'] = { class_type: 'LatentUpscaleBy', inputs: { upscale_method: 'bislerp', scale_by: Number(plan.hires.toFixed(3)), samples: latent } };
+    g['11'] = { class_type: 'KSampler', inputs: { seed: r.seed + 1, steps: Math.max(10, Math.round(r.steps * 0.6)), cfg: tune.cfg ?? (sdxl ? 6 : 7), sampler_name: tune.sampler ?? 'euler_ancestral', scheduler: tune.scheduler ?? 'normal', denoise: 0.45, model: ['4', 0], positive: ['6', 0], negative: ['7', 0], latent_image: ['10', 0] } };
+    latent = ['11', 0];
   }
-  const o = await comfyRun(url, graph, 'image', 10 * 60_000, opts.signal, opts.onTick);
-  return { ...o, engine: label, width: r.width, height: r.height };
+  g['8'] = { class_type: 'VAEDecode', inputs: { samples: latent, vae: ['4', 2] } };
+  let image: [string, number] = ['8', 0];
+  if (plan.upscale === 'model' && o.upscaler) {
+    g['12'] = { class_type: 'UpscaleModelLoader', inputs: { model_name: o.upscaler } };
+    g['13'] = { class_type: 'ImageUpscaleWithModel', inputs: { upscale_model: ['12', 0], image } };
+    image = ['13', 0];
+  }
+  if (plan.upscale !== 'none') {
+    g['14'] = { class_type: 'ImageScale', inputs: { upscale_method: 'lanczos', width: plan.target.width, height: plan.target.height, crop: 'center', image } };
+    image = ['14', 0];
+  }
+  g['9'] = { class_type: 'SaveImage', inputs: { filename_prefix: 'SAMMI', images: image } };
+  return g;
+}
+
+/** Upscale-only job for an existing picture (cloud/free results, "upscale this to 4K"). */
+export function comfyUpscaleGraph(uploaded: string, target: { width: number; height: number }, upscaler?: string) {
+  const g: Record<string, any> = { '1': { class_type: 'LoadImage', inputs: { image: uploaded } } };
+  let image: [string, number] = ['1', 0];
+  if (upscaler) {
+    g['2'] = { class_type: 'UpscaleModelLoader', inputs: { model_name: upscaler } };
+    g['3'] = { class_type: 'ImageUpscaleWithModel', inputs: { upscale_model: ['2', 0], image } };
+    image = ['3', 0];
+  }
+  g['4'] = { class_type: 'ImageScale', inputs: { upscale_method: 'lanczos', width: target.width, height: target.height, crop: 'center', image } };
+  g['5'] = { class_type: 'SaveImage', inputs: { filename_prefix: 'SAMMI_up', images: ['4', 0] } };
+  return g;
+}
+
+async function comfyUpload(url: string, buf: Buffer, ext: string, signal?: AbortSignal): Promise<string> {
+  const fd = new FormData();
+  fd.append('image', new Blob([new Uint8Array(buf)], { type: ext === 'png' ? 'image/png' : 'image/jpeg' }), `sammi_in_${Date.now()}.${ext}`);
+  fd.append('overwrite', 'true');
+  const r = await fetch(trim(url) + '/upload/image', { method: 'POST', body: fd, signal });
+  const j: any = await r.json().catch(() => ({}));
+  if (!r.ok || !j.name) throw new Error('ComfyUI upload failed');
+  return j.subfolder ? `${j.subfolder}/${j.name}` : j.name;
+}
+
+/** AI-upscale an existing image with ComfyUI's upscaler to an exact size. */
+export async function comfyUpscale(url: string, src: { buf: Buffer; ext: string }, target: { width: number; height: number }, signal?: AbortSignal): Promise<{ buf: Buffer; ext: string; upscaler: string | null }> {
+  const up = pickUpscaler(await comfyUpscalers(url)) ?? null;
+  const name = await comfyUpload(url, src.buf, src.ext, signal);
+  const o = await comfyRun(url, comfyUpscaleGraph(name, target, up ?? undefined), 'image', 10 * 60_000, signal);
+  return { ...o, upscaler: up };
+}
+
+export interface ComfyImageOpts { checkpoint?: string; workflowFile?: string; tune?: SamplerTune; lowMemory?: boolean; baseOverride?: number; signal?: AbortSignal; onTick?: (s: number) => void; onPlan?: (p: LocalPlan, ckpt: string, upscaler?: string) => void }
+
+export async function comfyImage(url: string, r: ImageRequest, opts: ComfyImageOpts): Promise<MediaResult> {
+  const target = r.target ?? { width: r.width, height: r.height };
+  if (opts.workflowFile) {
+    // a user workflow decides its own pipeline; we only fill the placeholders with the delivered size
+    const graph = fillWorkflow(JSON.parse(fs.readFileSync(opts.workflowFile, 'utf8')), { prompt: r.prompt, negative: r.negative, seed: r.seed, width: target.width, height: target.height, steps: r.steps });
+    const o = await comfyRun(url, graph, 'image', 15 * 60_000, opts.signal, opts.onTick);
+    return { ...o, engine: 'ComfyUI · ' + path.basename(opts.workflowFile) };
+  }
+  const ckpts = await comfyCheckpoints(url);
+  const ckpt = opts.checkpoint && ckpts.includes(opts.checkpoint) ? opts.checkpoint : ckpts[0];
+  if (!ckpt) throw new Error('ComfyUI has no checkpoints. Run “Install & Calibrate Local Image Engine”, or put a model in ComfyUI/models/checkpoints.');
+  const upscaler = pickUpscaler(await comfyUpscalers(url));
+  const plan = planLocal(target, nativeBase(ckpt), { upscaler: !!upscaler, lowMemory: !!opts.lowMemory, baseOverride: opts.baseOverride });
+  opts.onPlan?.(plan, ckpt, upscaler);
+  const graph = comfyPipelineGraph(ckpt, r, plan, { tune: opts.tune, upscaler });
+  const o = await comfyRun(url, graph, 'image', 20 * 60_000, opts.signal, opts.onTick);
+  const how = [plan.hires > 1 ? `hires ×${plan.hires.toFixed(2)}` : '', plan.upscale === 'model' ? `AI-upscaled (${upscaler!.replace(/\.(pth|safetensors)$/i, '')})` : plan.upscale === 'lanczos' ? 'resampled' : ''].filter(Boolean).join(', ');
+  return { ...o, engine: 'ComfyUI · ' + ckpt.replace(/\.(safetensors|ckpt)$/i, '') + (how ? ` · ${how}` : ''), width: target.width, height: target.height, method: plan.upscale === 'model' ? 'ai-upscale' : plan.upscale === 'lanczos' ? 'resampled' : 'native', native: plan.decoded };
+}
+
+/** Exact-size Lanczos resize (fill + centre crop) with FFmpeg — the non-AI fallback, always labelled as such. */
+export async function lanczosResize(src: { buf: Buffer; ext: string }, target: { width: number; height: number }, signal?: AbortSignal): Promise<Buffer> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sammi-rs-'));
+  try {
+    const inp = path.join(dir, 'in.' + (src.ext || 'png')), out = path.join(dir, 'out.png');
+    fs.writeFileSync(inp, src.buf);
+    await runFfmpeg(['-y', '-loglevel', 'error', '-i', inp, '-vf', `scale=${target.width}:${target.height}:force_original_aspect_ratio=increase:flags=lanczos,crop=${target.width}:${target.height}`, '-frames:v', '1', out], signal, 120_000);
+    return fs.readFileSync(out);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 }
 
 export async function comfyVideo(url: string, r: VideoRequest, workflowFile: string, opts: { signal?: AbortSignal; onTick?: (s: number) => void }): Promise<MediaResult> {
@@ -114,16 +218,30 @@ export async function comfyVideo(url: string, r: VideoRequest, workflowFile: str
 }
 
 // ------------------------------------------------------------------ AUTOMATIC1111 / Forge
-export async function a1111Image(url: string, r: ImageRequest, signal?: AbortSignal): Promise<MediaResult> {
-  const res = await fetch(trim(url) + '/sdapi/v1/txt2img', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, signal,
-    body: JSON.stringify({ prompt: r.prompt, negative_prompt: r.negative, steps: r.steps, width: r.width, height: r.height, cfg_scale: 7, sampler_name: 'Euler a', seed: r.seed, batch_size: 1, n_iter: 1 }),
-  });
+export async function a1111Image(url: string, r: ImageRequest, o: { signal?: AbortSignal; lowMemory?: boolean; baseOverride?: number } = {}): Promise<MediaResult> {
+  const base = trim(url);
+  const target = r.target ?? { width: r.width, height: r.height };
+  let model = '';
+  try { const opt: any = await (await fetch(base + '/sdapi/v1/options', { signal: o.signal })).json(); model = String(opt?.sd_model_checkpoint ?? ''); } catch { /* ignore */ }
+  const plan = planLocal(target, nativeBase(model), { upscaler: true, lowMemory: !!o.lowMemory, baseOverride: o.baseOverride });
+  const body: any = { prompt: r.prompt, negative_prompt: r.negative, steps: r.steps, width: plan.base.width, height: plan.base.height, cfg_scale: 7, sampler_name: 'Euler a', seed: r.seed, batch_size: 1, n_iter: 1 };
+  if (plan.hires > 1) Object.assign(body, { enable_hr: true, hr_scale: Number(plan.hires.toFixed(3)), hr_upscaler: 'Latent', denoising_strength: 0.45, hr_second_pass_steps: Math.max(10, Math.round(r.steps * 0.6)) });
+  const res = await fetch(base + '/sdapi/v1/txt2img', { method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: o.signal, body: JSON.stringify(body) });
   const j: any = await res.json().catch(() => ({}));
   if (!res.ok || !j.images?.[0]) throw new Error('Automatic1111 error: ' + JSON.stringify(j.detail ?? j.error ?? j).slice(0, 300));
-  let model = '';
-  try { model = JSON.parse(j.info ?? '{}').sd_model_name ?? ''; } catch { /* ignore */ }
-  return { buf: Buffer.from(j.images[0].replace(/^data:[^,]+,/, ''), 'base64'), ext: 'png', engine: 'Automatic1111' + (model ? ' · ' + model : ''), width: r.width, height: r.height };
+  try { model = JSON.parse(j.info ?? '{}').sd_model_name ?? model; } catch { /* ignore */ }
+  let b64: string = j.images[0].replace(/^data:[^,]+,/, '');
+  let method: MediaResult['method'] = 'native';
+  if (plan.upscale !== 'none') {
+    // Extras tab: R-ESRGAN 4x+ to the exact size (crop keeps the aspect exact)
+    const up = await fetch(base + '/sdapi/v1/extra-single-image', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: o.signal,
+      body: JSON.stringify({ image: b64, resize_mode: 1, upscaling_resize_w: target.width, upscaling_resize_h: target.height, upscaling_crop: true, upscaler_1: plan.upscale === 'model' ? 'R-ESRGAN 4x+' : 'Lanczos', upscaler_2: 'None', extras_upscaler_2_visibility: 0 }),
+    });
+    const uj: any = await up.json().catch(() => ({}));
+    if (up.ok && uj.image) { b64 = String(uj.image).replace(/^data:[^,]+,/, ''); method = plan.upscale === 'model' ? 'ai-upscale' : 'resampled'; }
+  }
+  return { buf: Buffer.from(b64, 'base64'), ext: 'png', engine: 'Automatic1111' + (model ? ' · ' + model : '') + (method === 'ai-upscale' ? ' · AI-upscaled (R-ESRGAN 4x+)' : ''), width: target.width, height: target.height, method, native: plan.decoded };
 }
 
 // ------------------------------------------------------------------ FFmpeg storyboard
@@ -253,7 +371,7 @@ export function storyboardShots(prompt: string, n: number): string[] {
 
 /** Output frame size for an aspect ratio; `long` = length of the longer side. */
 export function videoDims(aspect: VideoRequest['aspect'], long = 1280): { W: number; H: number } {
-  const [a, b] = ({ '1:1': [1, 1], '16:9': [16, 9], '9:16': [9, 16], '4:3': [4, 3], '3:4': [3, 4] } as const)[aspect];
+  const [a, b] = ASPECTS[aspect] ?? [ratioOf(aspect), 1];
   const even = (n: number) => Math.round(n / 2) * 2;
   return a >= b ? { W: long, H: even((long * b) / a) } : { W: even((long * a) / b), H: long };
 }
@@ -280,4 +398,46 @@ export async function titleCardStills(prompt: string, n: number, aspect: VideoRe
   const files: string[] = [];
   for (let i = 0; i < n; i++) { const f = path.join(dir, `card${i}.png`); await titleCard(shots[i], f, i, n, W, H, signal); files.push(f); }
   return { files, dir };
+}
+
+// ------------------------------------------------------------------ image-to-image (ComfyUI)
+/** img2img graph: the source picture is re-painted at `denoise` strength (0.2 keeps it, 0.7 reimagines it). */
+export function comfyImg2ImgGraph(ckpt: string, uploaded: string, r: ImageRequest, denoise: number, gen: { width: number; height: number }, o: { tune?: SamplerTune; upscaler?: string; target?: { width: number; height: number } }) {
+  const sdxl = /xl|sdxl|pony|illustrious/i.test(ckpt);
+  const g: Record<string, any> = {
+    '1': { class_type: 'LoadImage', inputs: { image: uploaded } },
+    '2': { class_type: 'ImageScale', inputs: { upscale_method: 'lanczos', width: gen.width, height: gen.height, crop: 'center', image: ['1', 0] } },
+    '4': { class_type: 'CheckpointLoaderSimple', inputs: { ckpt_name: ckpt } },
+    '5': { class_type: 'VAEEncode', inputs: { pixels: ['2', 0], vae: ['4', 2] } },
+    '6': { class_type: 'CLIPTextEncode', inputs: { text: r.prompt, clip: ['4', 1] } },
+    '7': { class_type: 'CLIPTextEncode', inputs: { text: r.negative, clip: ['4', 1] } },
+    '3': { class_type: 'KSampler', inputs: { seed: r.seed, steps: Math.max(r.steps, Math.ceil(12 / Math.max(0.2, denoise))), cfg: o.tune?.cfg ?? (sdxl ? 6 : 7), sampler_name: o.tune?.sampler ?? 'euler_ancestral', scheduler: o.tune?.scheduler ?? 'normal', denoise: Math.max(0.05, Math.min(1, denoise)), model: ['4', 0], positive: ['6', 0], negative: ['7', 0], latent_image: ['5', 0] } },
+    '8': { class_type: 'VAEDecode', inputs: { samples: ['3', 0], vae: ['4', 2] } },
+  };
+  let image: [string, number] = ['8', 0];
+  const t = o.target ?? gen;
+  if (t.width * t.height > gen.width * gen.height && o.upscaler) {
+    g['12'] = { class_type: 'UpscaleModelLoader', inputs: { model_name: o.upscaler } };
+    g['13'] = { class_type: 'ImageUpscaleWithModel', inputs: { upscale_model: ['12', 0], image } };
+    image = ['13', 0];
+  }
+  if (t.width !== gen.width || t.height !== gen.height) { g['14'] = { class_type: 'ImageScale', inputs: { upscale_method: 'lanczos', width: t.width, height: t.height, crop: 'center', image } }; image = ['14', 0]; }
+  g['9'] = { class_type: 'SaveImage', inputs: { filename_prefix: 'SAMMI_i2i', images: image } };
+  return g;
+}
+
+/** Re-paint an existing picture with a prompt (image-to-image). */
+export async function comfyImg2Img(url: string, src: { buf: Buffer; ext: string }, r: ImageRequest, denoise: number, opts: { checkpoint?: string; tune?: SamplerTune; baseOverride?: number; signal?: AbortSignal }): Promise<MediaResult> {
+  const ckpts = await comfyCheckpoints(url);
+  const ckpt = opts.checkpoint && ckpts.includes(opts.checkpoint) ? opts.checkpoint : ckpts[0];
+  if (!ckpt) throw new Error('ComfyUI has no checkpoints.');
+  const target = r.target ?? { width: r.width, height: r.height };
+  const native = opts.baseOverride ?? nativeBase(ckpt);
+  // denoise at up to ~1.5× native pixels (enough detail, safe on 4 GB), upscale the rest
+  const k = Math.min(1, Math.sqrt(((native * 1.5) ** 2) / (target.width * target.height)));
+  const gen = { width: Math.max(256, Math.round((target.width * k) / 64) * 64), height: Math.max(256, Math.round((target.height * k) / 64) * 64) };
+  const upscaler = pickUpscaler(await comfyUpscalers(url));
+  const name = await comfyUpload(url, src.buf, src.ext, opts.signal);
+  const o = await comfyRun(url, comfyImg2ImgGraph(ckpt, name, r, denoise, gen, { tune: opts.tune, upscaler, target }), 'image', 15 * 60_000, opts.signal);
+  return { ...o, engine: `ComfyUI img2img · ${ckpt.replace(/\.(safetensors|ckpt)$/i, '')} · strength ${denoise.toFixed(2)}`, width: target.width, height: target.height, method: target.width * target.height > gen.width * gen.height ? (upscaler ? 'ai-upscale' : 'resampled') : 'native', native: gen };
 }

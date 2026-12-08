@@ -15,6 +15,7 @@ const bridge: SammiBridge = {
   installImageEngine: (dir?: string) => ipcRenderer.invoke('install-image-engine', dir),
   calibrateImageEngine: () => ipcRenderer.invoke('calibrate-image-engine'),
   newPairingPin: () => ipcRenderer.invoke('new-pairing-pin'),
+  memoryAction: (action: 'list' | 'open' | 'export' | 'forget-all') => ipcRenderer.invoke('memory-action', action),
   openMedia: (file, reveal) => ipcRenderer.invoke('open-media', file, reveal),
   completeFirstRun: (patch) => ipcRenderer.invoke('complete-first-run', patch),
   regenerateRemoteKey: () => ipcRenderer.invoke('regenerate-remote-key'),

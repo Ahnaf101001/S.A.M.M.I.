@@ -152,7 +152,7 @@ describe('zero-friction image generation', () => {
       }
       const refused = await tool.run({ prompt: 'a nude figure' }, { note: () => {}, cite: () => {}, lang: 'en' });
       assert.equal(refused.ok, false);
-      assert.match(refused.say ?? '', /PG-13/);
+      assert.match(refused.say ?? '', /classy|PG-13/);
     } finally { updateSettings({ networkMode: before, media: { ...loadSettings().media, freeOnline: prevFree, autoStartLocal: prevAuto } }); }
   });
 });

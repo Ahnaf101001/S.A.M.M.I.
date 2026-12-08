@@ -2,7 +2,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import type { ToolDef } from './registry';
-import { searchVault, readNote, writeNote, appendNote, replaceInNote, slugify, archiveNote, resolveNote, vaultRoot, Embedder } from '../vault';
+import { searchVault, readNote, writeNote, appendNote, replaceInNote, slugify, archiveNote, resolveNote, vaultRoot, Embedder, listMemories, forgetMemories } from '../vault';
 
 let embedder: Embedder | undefined;
 export function setEmbedder(e: Embedder | undefined) { embedder = e; }
@@ -103,6 +103,30 @@ export const memoryTools: ToolDef[] = [
     run: async (a: any) => {
       const p = appendNote(`preferences/${slugify(a.topic)}.md`, a.fact);
       return { ok: true, summary: `Got it — I'll remember that (${p}).` };
+    },
+  },
+  {
+    name: 'list_memories', domain: 'memory', description: 'Show what S.A.M.M.I. remembers about the user (every saved preference / personal fact). Use for "what do you remember about me?".',
+    parameters: { type: 'object', properties: { filter: { type: 'string', description: 'Only facts containing this text' } } },
+    tier: 1, describe: () => 'List remembered preferences',
+    examples: ['What do you remember about me?', 'Show my saved preferences', 'amar sombondhe ki mone rekhecho?'],
+    run: async (a: any) => {
+      const all = listMemories().filter((f) => !a.filter || f.text.toLowerCase().includes(String(a.filter).toLowerCase()));
+      if (!all.length) return { ok: true, summary: a.filter ? `Nothing remembered about "${a.filter}".` : 'No saved preferences yet.' };
+      return { ok: true, data: all, summary: `${all.length} remembered fact(s):\n` + all.map((f) => `- ${f.text}  (${f.note})`).join('\n') };
+    },
+  },
+  {
+    name: 'forget_preference', domain: 'memory', description: 'Forget remembered facts that mention some text (or "*" for everything). Reversible: removed lines are kept in vault/archive/forgotten-<date>.md. Use for "forget that…", "stop remembering…".',
+    parameters: { type: 'object', properties: { query: { type: 'string', minLength: 1, description: 'Text the facts mention, a topic name, or "*" for all' } }, required: ['query'] },
+    // forgetting everything is a bigger step → the approval gate asks first
+    tier: (a: any) => (String(a?.query ?? '').trim() === '*' ? 2 : 1),
+    describe: (a: any) => (String(a.query).trim() === '*' ? 'Forget EVERYTHING remembered about you (archived, recoverable)' : `Forget facts about "${a.query}"`),
+    examples: ['Forget that I like dark themes', 'Stop remembering my coffee order', 'oita bhule jao'],
+    run: async (a: any) => {
+      const r = forgetMemories(String(a.query));
+      if (!r.removed.length) return { ok: true, summary: `I had nothing saved about "${a.query}".` };
+      return { ok: true, data: r, summary: `Forgot ${r.removed.length} fact(s): ${r.removed.map((f) => '"' + f.text.slice(0, 60) + '"').join(', ')}. A copy is in vault/${r.archive} if you change your mind.` };
     },
   },
   {

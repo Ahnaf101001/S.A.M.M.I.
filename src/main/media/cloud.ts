@@ -1,6 +1,7 @@
 // Online media engines. Keys come from .env / HUD Settings → Media. Each function returns raw bytes.
 import type { ImageRequest, VideoRequest, MediaResult, Aspect } from './common';
 import { download, poll, extFromMime } from './common';
+import { ratioOf } from './quality';
 import { getKey, KeyName } from '../config';
 
 export type CloudImage = 'openai' | 'gemini' | 'stability' | 'fal' | 'replicate' | 'luma';
@@ -16,13 +17,15 @@ async function jsonOrThrow(r: Response, label: string) {
   return j;
 }
 
-const openaiSize = (a: Aspect) => (a === '16:9' || a === '4:3' ? '1536x1024' : a === '9:16' || a === '3:4' ? '1024x1536' : '1024x1024');
+const openaiSize = (a: Aspect) => { const r = ratioOf(a); return r >= 1.2 ? '1536x1024' : r <= 0.83 ? '1024x1536' : '1024x1024'; };
 const falImageSize = (a: Aspect) => ({ '1:1': 'square_hd', '16:9': 'landscape_16_9', '9:16': 'portrait_16_9', '4:3': 'landscape_4_3', '3:4': 'portrait_4_3' } as const)[a];
 
 // ================================================================== zero-key public engine
 /** Pollinations.ai public text-to-image endpoint (no account, no key; safe=true keeps their NSFW filter on). */
 export function pollinationsUrl(r: Pick<ImageRequest, 'prompt' | 'negative' | 'width' | 'height' | 'seed'>, model = 'flux') {
-  const w = Math.min(1440, Math.max(256, r.width)), h = Math.min(1440, Math.max(256, r.height));
+  // the free tier renders up to ~1440 px on the long side: keep the aspect ratio, upscale afterwards
+  const k = Math.min(1, 1440 / Math.max(r.width, r.height));
+  const w = Math.max(256, Math.round((r.width * k) / 8) * 8), h = Math.max(256, Math.round((r.height * k) / 8) * 8);
   const q = new URLSearchParams({ width: String(w), height: String(h), seed: String(r.seed % 2147483647), nologo: 'true', safe: 'true', private: 'true', model });
   if (r.negative) q.set('negative_prompt', r.negative.slice(0, 300));
   return `https://image.pollinations.ai/prompt/${encodeURIComponent(r.prompt.slice(0, 1500))}?${q}`;
@@ -48,6 +51,9 @@ export async function freeImage(r: ImageRequest, signal?: AbortSignal): Promise<
 
 // ================================================================== images
 export async function cloudImage(p: CloudImage, r: ImageRequest, o: Opts): Promise<MediaResult> {
+  // providers only know the classic ratios: ask for the nearest one, the result is cropped/upscaled to the exact target afterwards
+  const CLASSIC = ['1:1', '16:9', '9:16', '4:3', '3:4'];
+  if (!CLASSIC.includes(r.aspect)) { const want = ratioOf(r.aspect); r = { ...r, aspect: CLASSIC.reduce((b, c) => (Math.abs(Math.log(ratioOf(c) / want)) < Math.abs(Math.log(ratioOf(b) / want)) ? c : b)) }; }
   switch (p) {
     case 'openai': {
       const key = need('OPENAI_API_KEY', 'OpenAI');

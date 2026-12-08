@@ -76,6 +76,10 @@ export interface PublicSettings {
   hotkey: string;
   ollamaOnline: boolean;
   sttOnline: boolean;
+  sttError?: string;
+  /** last speech engine that really produced audio: edge | kokoro | openai | elevenlabs | system | '' (none yet) */
+  ttsEngine?: string;
+  ttsError?: string;
   networkMode: NetworkMode;
   thermalMode: ThermalMode;
   /** Provider actually used for the next chat request after applying the network mode. */
@@ -91,6 +95,7 @@ export interface PublicSettings {
     cloudImage: string; cloudVideo: string; negativePrompt: string; style: string; width: number; height: number; videoSeconds: number;
     localStatus: { comfyui: boolean; a1111: boolean; ffmpeg: boolean; installed?: boolean; engineKind?: string | null; engineDir?: string | null; autoStart?: boolean };
     autoStartLocal: boolean; freeOnline: boolean; localEngineDir: string; defaultEngineDir: string;
+    quality: 'draft' | 'standard' | 'high' | 'ultra'; aspect: string; mature: boolean; matureConfirmedAt: string;
     calibration?: { gpu: string; vramMB: number; ramGB: number; profile: string; checkpoint: string; width: number; height: number; steps: number; flags: string[] } | null;
     installing?: boolean;
   };
@@ -132,6 +137,7 @@ export interface SammiBridge {
   installImageEngine(dir?: string): Promise<{ ok: boolean; message: string }>;
   calibrateImageEngine(): Promise<PublicSettings>;
   newPairingPin(): Promise<PublicSettings>;
+  memoryAction(action: 'list' | 'open' | 'export' | 'forget-all'): Promise<{ ok: boolean; message?: string; facts?: { text: string; note: string }[] }>;
   hide(): void;
   shutdown(): void;
   speakingDone(): void;

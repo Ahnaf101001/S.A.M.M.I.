@@ -12,11 +12,11 @@ describe('tool registry', () => {
     const count = (d: string) => reg.list().filter((t) => t.domain === d).length;
     assert.equal(count('os'), 8, 'Window & OS');
     assert.equal(count('hardware'), 8, 'Hardware & optimization');
-    assert.equal(count('memory'), 7, 'Memory vault');
+    assert.equal(count('memory'), 9, 'Memory vault (incl. list / forget)');
     assert.equal(count('developer'), 5, 'Developer');
     assert.equal(count('web'), 4, 'Web');
     assert.ok(count('productivity') >= 4, 'Productivity');
-    assert.equal(count('media'), 3, 'Media Studio (image, video, gallery)');
+    assert.equal(count('media'), 5, 'Media Studio (image, upscale, restyle, video, gallery)');
   });
 
   test('every tool has description, schema, describe() and example prompts', () => {

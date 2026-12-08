@@ -22,6 +22,8 @@ export interface RemoteDeps {
   screen?: () => Promise<string>;
   /** Called after a phone paired with the PIN. */
   paired?: (ip: string) => void;
+  /** The user's remembered preferences + profile, so the phone's standalone mode knows them too (read-only). */
+  memory?: () => { userName: string; addressAs: string; facts: string[] };
 }
 
 interface Buffered { seq: number; ev: HudEvent }
@@ -202,6 +204,10 @@ export class RemoteServer {
       return this.json(res, 200, a ?? { engine: 'none' });
     }
     if (req.method === 'POST' && p === '/api/cancel') { this.d.cancel(); return this.json(res, 200, { ok: true }); }
+    if (req.method === 'GET' && p === '/api/memory') {
+      if (!this.d.memory) return this.json(res, 501, { error: 'memory unavailable' });
+      return this.json(res, 200, { ...this.d.memory(), ts: Date.now() });
+    }
     if (req.method === 'POST' && p === '/api/screen') {
       if (!this.d.screen) return this.json(res, 501, { error: 'screen capture unavailable' });
       this.d.log?.(`remote: screen capture requested from ${ip}`);

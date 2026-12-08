@@ -10,7 +10,7 @@
   IfSilent sammi_img_skip
   MessageBox MB_YESNO|MB_ICONQUESTION "Set up the Local Image Engine now?$\r$\n$\r$\nS.A.M.M.I. will detect your GPU and RAM, calibrate safe settings (low-VRAM mode on 4 GB cards), and install a portable ComfyUI with a compact, fast image model (about 4 GB download) so pictures work fully offline.$\r$\n$\r$\nYou can also do this later in Settings - Media Studio. Without it, S.A.M.M.I. still creates images with the free online engine." /SD IDNO IDNO sammi_img_skip
     CreateDirectory "$LOCALAPPDATA\S.A.M.M.I\Engines\ImageGen"
-    Exec '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\resources\scripts\Setup-ImageEngine.ps1" -InstallDir "$LOCALAPPDATA\S.A.M.M.I\Engines\ImageGen"'
+    Exec '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\resources\scripts\Setup-ImageEngine.ps1" -InstallDir "$LOCALAPPDATA\S.A.M.M.I\Engines\ImageGen" -Yes'
   sammi_img_skip:
 !macroend
 

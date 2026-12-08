@@ -2,25 +2,40 @@ import * as fs from 'fs';
 import * as path from 'path';
 import type { MediaItem } from '../../shared/types';
 import { paths, ensureDir } from '../paths';
+import { ratioOf } from './quality';
 
-export type Aspect = '1:1' | '16:9' | '9:16' | '4:3' | '3:4';
-export const ASPECTS: Record<Aspect, [number, number]> = { '1:1': [1, 1], '16:9': [16, 9], '9:16': [9, 16], '4:3': [4, 3], '3:4': [3, 4] };
+/** "W:H" ratio. The named ones get exact handling by every provider; any other ratio ("2.39:1") is honoured by local engines and resizing. */
+export type Aspect = string;
+export const ASPECTS: Record<string, [number, number]> = { '1:1': [1, 1], '16:9': [16, 9], '9:16': [9, 16], '4:3': [4, 3], '3:4': [3, 4], '4:5': [4, 5], '5:4': [5, 4], '2:3': [2, 3], '3:2': [3, 2], '21:9': [21, 9] };
 
-export interface ImageRequest { prompt: string; negative: string; width: number; height: number; aspect: Aspect; steps: number; seed: number }
+export interface ImageRequest {
+  prompt: string; negative: string;
+  /** generation size handed to the engine */
+  width: number; height: number;
+  aspect: Aspect; steps: number; seed: number;
+  /** delivered size the user asked for (after upscaling); defaults to width × height */
+  target?: { width: number; height: number };
+}
 export interface VideoRequest { prompt: string; negative: string; aspect: Aspect; seconds: number; seed: number }
-export interface MediaResult { buf: Buffer; ext: string; engine: string; width?: number; height?: number; seconds?: number }
+export interface MediaResult {
+  buf: Buffer; ext: string; engine: string; width?: number; height?: number; seconds?: number;
+  /** how the delivered size was reached */
+  method?: 'native' | 'ai-upscale' | 'resampled';
+  /** size the model actually painted before upscaling */
+  native?: { width: number; height: number };
+}
 
 /** Nearest supported aspect ratio for a width × height. */
 export function aspectOf(w: number, h: number): Aspect {
   const r = w / h;
   let best: Aspect = '1:1', d = Infinity;
-  for (const [k, [a, b]] of Object.entries(ASPECTS) as [Aspect, [number, number]][]) { const dd = Math.abs(Math.log(r / (a / b))); if (dd < d) { d = dd; best = k; } }
+  for (const [k, [a, b]] of Object.entries(ASPECTS)) { const dd = Math.abs(Math.log(r / (a / b))); if (dd < d) { d = dd; best = k; } }
   return best;
 }
 
 /** Pixel size for an aspect ratio at ~`base`² pixels, rounded to multiples of 64 (what SD/SDXL expect). */
 export function sizeFor(aspect: Aspect, base = 1024): { width: number; height: number } {
-  const [a, b] = ASPECTS[aspect];
+  const [a, b] = ASPECTS[aspect] ?? [ratioOf(aspect), 1];
   const k = Math.sqrt((base * base) / (a * b));
   const r64 = (n: number) => Math.max(256, Math.round(n / 64) * 64);
   return { width: r64(a * k), height: r64(b * k) };

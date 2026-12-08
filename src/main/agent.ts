@@ -84,6 +84,7 @@ export class Agent {
   lastRoute = '';
   /** Language of the request in flight (tools phrase their replies in it). */
   private curLang: Lang = 'en';
+  private curText = '';
 
   constructor(private d: AgentDeps) {
     d.gate.on('request', (req) => {
@@ -154,6 +155,7 @@ export class Agent {
     this.d.emit({ type: 'stop-speaking', payload: null });
     this.logEntry({ kind: 'user', text: (source === 'voice' ? '🎙 ' : '') + text, lang });
     this.curLang = lang;
+    this.curText = text;
     this.setState('thinking');
     const t0 = Date.now();
 
@@ -239,6 +241,7 @@ export class Agent {
       captureCamera: this.d.captureCamera,
       media: (item: MediaItem) => { this.logEntry({ kind: 'system', text: item.prompt, tool: item.kind === 'video' ? 'Media Studio · video' : 'Media Studio · image', media: item }); },
       lang: this.curLang,
+      userText: this.curText,
       signal,
     };
     let timeout: NodeJS.Timeout | undefined;

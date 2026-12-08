@@ -14,6 +14,9 @@ const log = createLogger('stt');
 export class SttService {
   private child: ChildProcess | null = null;
   ready = false;
+  error = '';
+  /** called whenever ready/error changes so the HUD pill never goes stale */
+  onChange: () => void = () => {};
 
   pythonExe() { return path.join(paths.venv, 'Scripts', 'python.exe'); }
   installed() { return fs.existsSync(this.pythonExe()); }
@@ -28,14 +31,14 @@ export class SttService {
     const device = s.thermalMode === 'cool' ? 'cpu' : 'auto';
     const modelsDir = path.join(path.dirname(paths.venv), 'models');
     this.child = spawn(this.pythonExe(), [path.join(paths.python, 'stt_server.py'), '--port', String(s.sttPort), '--model', s.sttModel, '--device', device, '--models-dir', modelsDir, '--parent', String(process.pid)], { windowsHide: true, stdio: ['ignore', out, out] });
-    this.child.on('exit', (c) => { log.info('stt worker exited ' + c); this.child = null; this.ready = false; });
+    this.child.on('exit', (c) => { log.info('stt worker exited ' + c); const was = this.ready; this.child = null; this.ready = false; if (was) this.onChange(); });
     log.info('stt worker started pid=' + this.child.pid);
     const poll = setInterval(async () => {
       if (!this.child) return clearInterval(poll);
       try {
         const j: any = await (await fetch(`http://127.0.0.1:${s.sttPort}/health`, { signal: AbortSignal.timeout(1000) })).json();
-        if (j.ready) { this.ready = true; clearInterval(poll); log.info(`stt ready (${j.model} on ${j.device})`); }
-        else if (j.error) { clearInterval(poll); log.error('stt load failed: ' + j.error); }
+        if (j.ready) { this.ready = true; this.error = ''; clearInterval(poll); log.info(`stt ready (${j.model} on ${j.device})`); this.onChange(); }
+        else if (j.error) { this.error = String(j.error).slice(0, 160); clearInterval(poll); log.error('stt load failed: ' + j.error); this.onChange(); }
       } catch { /* still starting */ }
     }, 1500);
   }

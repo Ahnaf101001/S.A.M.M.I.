@@ -27,3 +27,4 @@ desktop.ini
 .DS_Store
 .vscode/
 *.log
+config/secrets.dat

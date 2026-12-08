@@ -53,6 +53,10 @@ class TtsService {
   private status: KokoroStatus = 'off';
   private startPromise: Promise<boolean> | null = null;
   online = () => true;
+  /** engine that last produced real audio ('' = none yet); 'system' when every neural engine failed */
+  lastEngine = '';
+  lastError = '';
+  onChange: () => void = () => {};
 
   pythonExe() { return path.join(paths.venv, 'Scripts', 'python.exe'); }
   kokoroInstalled() { return fs.existsSync(path.join(paths.venv, 'Lib', 'site-packages', 'kokoro_onnx')); }
@@ -123,11 +127,14 @@ class TtsService {
         }
         if (buf.length < 400) throw new Error('empty audio');
         log.info(`${engine} ${text.length} chars → ${Math.round(buf.length / 1024)} KB in ${Date.now() - t0} ms`);
+        if (this.lastEngine !== engine) { this.lastEngine = engine; this.lastError = ''; this.onChange(); }
         return { b64: buf.toString('base64'), mime, engine, playbackRate: plan.playbackRate };
       } catch (e) {
+        this.lastError = `${engine}: ${String((e as Error)?.message ?? e).slice(0, 120)}`;
         log.warn(`${engine} tts failed: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
       }
     }
+    if (!only && this.lastEngine !== 'system') { this.lastEngine = 'system'; this.onChange(); }
     return null;
   }
 }

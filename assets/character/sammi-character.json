@@ -1,0 +1,24 @@
+{
+  "name": "S.A.M.M.I.",
+  "casualName": "Sammy",
+  "reference": "H:/S.A.M.M.I/References/SAMMI-Visual-Reference.png (original, never modified)",
+  "portrait": "assets/character/sammi-portrait.png",
+  "avatar": "assets/character/sammi-avatar.png",
+  "age": "adult (late twenties) — always depicted as an adult",
+  "identity": {
+    "hair": "long, voluminous, wavy honey-blonde hair with a soft centre part",
+    "face": "elegant oval face, defined brows, blue-grey eyes, straight nose, full softly tinted lips, light freckle-free complexion",
+    "makeup": "refined: soft smoky liner, long lashes, rose-nude lips",
+    "expression": "confident, a little teasing, subtle closed-lip smile",
+    "build": "feminine, tall, athletic-curvy silhouette"
+  },
+  "style": {
+    "signature": "sleek black futuristic fashion — fitted high-neck tops, structured black outfits with subtle gold hardware",
+    "palette": ["black", "graphite", "gold accent", "cyan HUD glow"],
+    "presentation": "sophisticated, confident, editorial"
+  },
+  "promptCore": "elegant adult woman in her late twenties, long voluminous wavy honey-blonde hair with a centre part, blue-grey eyes, refined makeup, confident subtle smile",
+  "promptStyleDefault": "sleek fitted black futuristic outfit with a high neck and subtle gold details",
+  "negative": "child, teen, young-looking, deformed face, extra fingers, lowres, blurry",
+  "consistency": "Prompt + fixed seed keeps the look close. For an exact face across poses, install an IP-Adapter FaceID or a character LoRA in ComfyUI and use a custom workflow (Settings → Media Studio → workflow)."
+}
