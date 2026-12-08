@@ -116,6 +116,8 @@
           <option value="ollama">Local · Ollama</option>
           <option value="gemini">Gemini</option>
           <option value="openai">OpenAI</option>
+          <option value="anthropic">Anthropic Claude</option>
+          <option value="llamacpp">Local · llama.cpp</option>
         </select>
         <select id="sel-lang" class="select" title="Language">
           <option value="auto">Auto · EN/বাং</option>
@@ -157,14 +159,19 @@
               <button data-v="ollama">Local Ollama <small>free · offline</small></button>
               <button data-v="gemini">Google Gemini <small>BYOK</small></button>
               <button data-v="openai">OpenAI <small>BYOK</small></button>
+              <button data-v="anthropic">Anthropic Claude <small>BYOK · text &amp; vision</small></button>
+              <button data-v="llamacpp">llama.cpp <small>local server</small></button>
             </div>
           </label>
           <label class="field"><span>Ollama model <em id="ollama-status"></em></span><select id="m-ollama" class="select w-full"></select></label>
           <label class="field"><span>Gemini model</span><select id="m-gemini" class="select w-full"></select></label>
           <label class="field"><span>OpenAI model</span><select id="m-openai" class="select w-full"></select></label>
+          <label class="field"><span>Claude model</span><select id="m-anthropic" class="select w-full"></select></label>
+          <label class="field"><span>llama.cpp server <em id="llamacpp-status"></em></span><input id="set-llamacpp-url" class="text-in" placeholder="http://127.0.0.1:8080" title="Address of a llama-server you run yourself (localhost only). Start it with --jinja for tool calls." /></label>
           <div class="field"><span>Models</span><button id="btn-refresh-models" class="ghost-btn">↻ Re-detect installed models</button></div>
           <label class="field"><span>Gemini API key <em id="key-gemini-status"></em></span><div class="flex gap-2"><input id="key-gemini" type="password" class="text-in" placeholder="AIza…" /><button data-key="gemini" class="ghost-btn save-key">Save</button></div></label>
           <label class="field"><span>OpenAI API key <em id="key-openai-status"></em></span><div class="flex gap-2"><input id="key-openai" type="password" class="text-in" placeholder="sk-…" /><button data-key="openai" class="ghost-btn save-key">Save</button></div></label>
+          <label class="field"><span>Anthropic API key <em id="key-anthropic-status"></em></span><div class="flex gap-2"><input id="key-anthropic" type="password" class="text-in" placeholder="sk-ant-…" /><button data-key="anthropic" class="ghost-btn save-key">Save</button></div></label>
           <div class="field col-span-2"><span>Safety</span><div class="text-[12px] leading-snug text-slate-400">Tier-2 actions (delete, kill, settings, mutating shell, sending) always require your approval — on the HUD, by voice, or from the phone app. This cannot be disabled.<br><b class="text-rose-300">Emergency stop</b> <span id="estop-key" class="font-mono text-amber-200">Ctrl+Alt+Shift+X</span> works system-wide: it cancels the agent, denies pending approvals, kills running automation commands and image jobs, and blocks new commands for 5 seconds. Also in the tray menu.</div></div>
         </div>
 

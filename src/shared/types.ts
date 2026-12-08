@@ -2,7 +2,10 @@
 
 export type CoreState = 'idle' | 'listening' | 'thinking' | 'tool' | 'speaking' | 'approval';
 
-export type ProviderId = 'ollama' | 'gemini' | 'openai';
+export type ProviderId = 'ollama' | 'gemini' | 'openai' | 'anthropic' | 'llamacpp';
+/** Providers that run on this computer (allowed in Offline mode). */
+export const LOCAL_PROVIDERS: readonly ProviderId[] = ['ollama', 'llamacpp'];
+export const isLocalProvider = (p: ProviderId | null | undefined) => !!p && (LOCAL_PROVIDERS as readonly string[]).includes(p);
 
 export type Lang = 'en' | 'bn';
 
@@ -70,7 +73,9 @@ export interface PublicSettings {
   provider: ProviderId;
   models: Record<ProviderId, string>;
   availableModels: Record<ProviderId, string[]>;
-  hasKey: { gemini: boolean; openai: boolean };
+  hasKey: { gemini: boolean; openai: boolean; anthropic: boolean };
+  llamacppOnline?: boolean;
+  llamacppUrl?: string;
   sttProvider: 'local' | 'openai' | 'gemini';
   ttsProvider: TtsEngine;
   ttsVoice: string;

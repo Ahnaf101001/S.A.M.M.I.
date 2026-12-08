@@ -25,6 +25,8 @@ export interface Settings {
   approvalTimeoutSec: number;
   maxAgentSteps: number;
   ollamaUrl: string;
+  /** llama.cpp llama-server address (loopback only). */
+  llamacppUrl: string;
   controlPort: number;
   sttPort: number;
   userName: string;
@@ -118,8 +120,8 @@ export interface MediaSettings {
 
 export const DEFAULT_SETTINGS: Settings = {
   provider: 'ollama',
-  models: { ollama: 'qwen2.5:3b', gemini: 'gemini-2.5-flash', openai: 'gpt-4o-mini' },
-  visionModels: { ollama: 'qwen2.5vl:3b', gemini: 'gemini-2.5-flash', openai: 'gpt-4o-mini' },
+  models: { ollama: 'qwen2.5:3b', gemini: 'gemini-2.5-flash', openai: 'gpt-4o-mini', anthropic: 'claude-opus-5-5', llamacpp: '' },
+  visionModels: { ollama: 'qwen2.5vl:3b', gemini: 'gemini-2.5-flash', openai: 'gpt-4o-mini', anthropic: 'claude-opus-5-5', llamacpp: '' },
   embedModel: 'nomic-embed-text',
   sttProvider: 'local',
   sttModel: 'small',
@@ -135,6 +137,7 @@ export const DEFAULT_SETTINGS: Settings = {
   approvalTimeoutSec: 90,
   maxAgentSteps: 6,
   ollamaUrl: 'http://127.0.0.1:11434',
+  llamacppUrl: 'http://127.0.0.1:8080',
   controlPort: 47823,
   sttPort: 47824,
   userName: 'Ahnaf Khan Sadaf',
@@ -230,7 +233,7 @@ export function loadEnv(): Record<string, string> {
   return env;
 }
 
-export type KeyName = 'GEMINI_API_KEY' | 'OPENAI_API_KEY' | 'BRAVE_API_KEY' | 'STABILITY_API_KEY' | 'FAL_KEY' | 'REPLICATE_API_TOKEN' | 'LUMA_API_KEY' | 'RUNWAYML_API_SECRET' | 'ELEVENLABS_API_KEY';
+export type KeyName = 'GEMINI_API_KEY' | 'OPENAI_API_KEY' | 'ANTHROPIC_API_KEY' | 'BRAVE_API_KEY' | 'STABILITY_API_KEY' | 'FAL_KEY' | 'REPLICATE_API_TOKEN' | 'LUMA_API_KEY' | 'RUNWAYML_API_SECRET' | 'ELEVENLABS_API_KEY';
 export const MEDIA_KEYS: Record<string, KeyName> = { openai: 'OPENAI_API_KEY', gemini: 'GEMINI_API_KEY', stability: 'STABILITY_API_KEY', fal: 'FAL_KEY', replicate: 'REPLICATE_API_TOKEN', luma: 'LUMA_API_KEY', runway: 'RUNWAYML_API_SECRET' };
 
 // ---------- encrypted key store: Windows DPAPI via Electron safeStorage (config/secrets.dat) ----------
@@ -266,7 +269,7 @@ export function keysEncrypted() { return !!crypt(); }
 /** Move API keys from a plain .env into the encrypted store (other .env lines are kept). Returns how many moved. */
 export function migrateEnvKeys(): number {
   if (!crypt() || !fs.existsSync(paths.envFile)) return 0;
-  const names = new Set<string>(['GEMINI_API_KEY', 'OPENAI_API_KEY', 'BRAVE_API_KEY', 'STABILITY_API_KEY', 'FAL_KEY', 'REPLICATE_API_TOKEN', 'LUMA_API_KEY', 'RUNWAYML_API_SECRET', 'ELEVENLABS_API_KEY']);
+  const names = new Set<string>(['GEMINI_API_KEY', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'BRAVE_API_KEY', 'STABILITY_API_KEY', 'FAL_KEY', 'REPLICATE_API_TOKEN', 'LUMA_API_KEY', 'RUNWAYML_API_SECRET', 'ELEVENLABS_API_KEY']);
   const env = loadEnv();
   const moving = Object.entries(env).filter(([k, v]) => names.has(k) && v);
   if (!moving.length) return 0;

@@ -339,7 +339,7 @@ function fillVoices() {
   sel.innerHTML = all.map(([v, l]) => `<option value="${esc(v)}" ${v === cur ? 'selected' : ''}>${esc(l)}</option>`).join('');
 }
 const THERMAL_LABEL: Record<string, string> = { cool: '❄ Cool', balanced: '◐ Balanced', performance: '⚡ Performance' };
-const PROVIDER_LABEL: Record<string, string> = { ollama: 'Local', gemini: 'Gemini', openai: 'OpenAI' };
+const PROVIDER_LABEL: Record<string, string> = { ollama: 'Local', gemini: 'Gemini', openai: 'OpenAI', anthropic: 'Claude', llamacpp: 'llama.cpp' };
 
 function setSeg(id: string, v: string) { document.querySelectorAll<HTMLButtonElement>(`#${id} button`).forEach((b) => b.classList.toggle('active', b.dataset.v === v)); }
 function val(id: string, v: string | number) { const el = $<HTMLInputElement>(id); if (document.activeElement !== el) el.value = String(v); }
@@ -423,7 +423,7 @@ function syncSettings() {
   $<HTMLSelectElement>('sel-provider').value = s.provider;
   $<HTMLSelectElement>('sel-lang').value = s.language;
   const pc = $('chip-provider');
-  const provOk = s.provider === 'ollama' ? s.ollamaOnline : s.hasKey[s.provider];
+  const provOk = s.provider === 'ollama' ? s.ollamaOnline : s.provider === 'llamacpp' ? !!s.llamacppOnline : s.hasKey[s.provider];
   pc.className = 'chip ' + (provOk ? 'ok' : 'bad');
   const shown = s.effectiveProvider ?? s.provider;
   pc.className = 'chip ' + (s.effectiveProvider ? 'ok' : 'bad');
@@ -441,6 +441,11 @@ Speaking: ${speak}${s.ttsError && s.ttsEngine === 'system' ? ' — ' + s.ttsErro
   opt($('m-ollama'), s.availableModels.ollama, s.models.ollama);
   opt($('m-gemini'), s.availableModels.gemini.length ? s.availableModels.gemini : ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'], s.models.gemini);
   opt($('m-openai'), s.availableModels.openai.length ? s.availableModels.openai : ['gpt-4o-mini', 'gpt-4o', 'gpt-4.1-mini'], s.models.openai);
+  opt($('m-anthropic'), s.availableModels.anthropic?.length ? s.availableModels.anthropic : ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'], s.models.anthropic);
+  $('key-anthropic-status').textContent = s.hasKey.anthropic ? '✓ saved' : '';
+  $('llamacpp-status').textContent = s.llamacppOnline ? `● online · ${s.models.llamacpp || 'model loaded'}` : '● not running';
+  $('llamacpp-status').style.color = s.llamacppOnline ? '#6ee7b7' : '#94a3b8';
+  if (document.activeElement !== $('set-llamacpp-url')) $<HTMLInputElement>('set-llamacpp-url').value = s.llamacppUrl ?? '';
   $('ollama-status').textContent = s.ollamaOnline ? `● online · ${s.availableModels.ollama.length} models` : '● offline';
   $('ollama-status').style.color = s.ollamaOnline ? '#6ee7b7' : '#fb7185';
   $('key-gemini-status').textContent = s.hasKey.gemini ? '✓ saved' : '';
@@ -492,7 +497,7 @@ $('mkey-save').addEventListener('click', async (e) => {
   e.preventDefault();
   const p = $<HTMLSelectElement>('mkey-provider').value, inp = $<HTMLInputElement>('mkey-value');
   if (!inp.value.trim()) return;
-  settings = await bridge.setApiKey(p, inp.value.trim()); inp.value = ''; syncSettings(); toast(`${p} key saved to .env`);
+  settings = await bridge.setApiKey(p, inp.value.trim()); inp.value = ''; syncSettings(); toast(`${p} key saved (encrypted)`);
 });
 $('btn-media-folder').addEventListener('click', (e) => { e.preventDefault(); bridge.openMediaFolder(); });
 $('btn-install-engine').addEventListener('click', async (e) => {
@@ -598,14 +603,15 @@ $('wiz-next').addEventListener('click', async () => {
 });
 
 document.querySelectorAll<HTMLButtonElement>('#seg-provider button').forEach((b) => b.addEventListener('click', () => applySettings({ provider: b.dataset.v })));
-(['ollama', 'gemini', 'openai'] as const).forEach((p) => $<HTMLSelectElement>(`m-${p}`).addEventListener('change', (e) => applySettings({ models: { ...settings!.models, [p]: (e.target as HTMLSelectElement).value } })));
+(['ollama', 'gemini', 'openai', 'anthropic'] as const).forEach((p) => $<HTMLSelectElement>(`m-${p}`).addEventListener('change', (e) => applySettings({ models: { ...settings!.models, [p]: (e.target as HTMLSelectElement).value } })));
 document.querySelectorAll<HTMLButtonElement>('.save-key').forEach((b) => b.addEventListener('click', async (e) => {
   e.preventDefault();
-  const p = b.dataset.key as 'gemini' | 'openai';
+  const p = b.dataset.key as 'gemini' | 'openai' | 'anthropic';
   const inp = $<HTMLInputElement>(`key-${p}`);
   if (!inp.value.trim()) return;
   settings = await bridge.setApiKey(p, inp.value.trim()); inp.value = ''; syncSettings(); toast(`${p} key saved to .env`);
 }));
+$<HTMLInputElement>('set-llamacpp-url').addEventListener('change', async (e) => { await applySettings({ llamacppUrl: (e.target as HTMLInputElement).value.trim() || 'http://127.0.0.1:8080' }); settings = await bridge.refreshModels(); syncSettings(); });
 $('btn-refresh-models').addEventListener('click', async (e) => { e.preventDefault(); settings = await bridge.refreshModels(); syncSettings(); toast('Models re-detected'); });
 $<HTMLSelectElement>('set-stt').addEventListener('change', (e) => applySettings({ sttProvider: (e.target as HTMLSelectElement).value }));
 $<HTMLSelectElement>('set-tts').addEventListener('change', (e) => applySettings({ ttsProvider: (e.target as HTMLSelectElement).value }));

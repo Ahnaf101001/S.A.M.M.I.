@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import type { CoreState, HudEvent, Lang, LogEntry, MediaItem, ProviderId } from '../shared/types';
+import { isLocalProvider } from '../shared/types';
 import type { ToolRegistry, ToolContext, ToolResult, ToolDef } from './tools/registry';
 import { resolveProvider, classifyIntent, toolAllowed, Availability, Intent } from './modes';
 import { ApprovalGate } from './approval';
@@ -8,7 +9,7 @@ import { routeIntent } from './router';
 import { PERSONA, nameBanter, polish, isCloser, userBlock, addressTerms } from './persona';
 import { detectLang, parseConfirmation } from './lang';
 import { loadSettings, getKey } from './config';
-import { getProvider, ollama, ChatMessage, ToolsUnsupportedError, ToolCall } from './providers';
+import { getProvider, ollama, llamacpp, ChatMessage, ToolsUnsupportedError, ToolCall } from './providers';
 import { paths, ensureDir } from './paths';
 import { listNotes, vaultRoot } from './vault';
 import { argsTouchExcluded, EXCLUSION_REFUSAL } from './exclusion';
@@ -272,7 +273,7 @@ export class Agent {
 
   // ------------------------------------------------------------------ LLM
   private avail(): Availability {
-    return this.d.availability?.() ?? { ollama: true, gemini: !!getKey('GEMINI_API_KEY'), openai: !!getKey('OPENAI_API_KEY'), internet: true };
+    return this.d.availability?.() ?? { ollama: true, gemini: !!getKey('GEMINI_API_KEY'), openai: !!getKey('OPENAI_API_KEY'), anthropic: !!getKey('ANTHROPIC_API_KEY'), llamacpp: false, internet: true };
   }
 
   /** Choose the provider for this request according to the network mode. */
@@ -287,6 +288,7 @@ export class Agent {
   async llmAvailable(text = '') {
     const r = this.pickProvider(text);
     if (r.provider === 'ollama') return ollama.available();
+    if (r.provider === 'llamacpp') return llamacpp.available();
     return !!r.provider;
   }
 
@@ -345,7 +347,7 @@ ${prefs ? `KNOWN USER PREFERENCES (from memory vault):\n${prefs}\n` : ''}`;
   private async runLLM(text: string, lang: Lang, ac: AbortController, t0: number): Promise<void> {
     if (!(await this.llmAvailable(text))) {
       const r = this.pickProvider(text);
-      const msg = r.provider === 'ollama' ? 'I can\'t reach Ollama. Start Ollama (or install it from ollama.com), or switch to Hybrid/Online mode with a Gemini/OpenAI key.' : r.reason;
+      const msg = r.provider === 'llamacpp' ? 'I can\'t reach llama.cpp (llama-server) on this computer. Start llama-server, or pick another provider in Settings.' : r.provider === 'ollama' ? 'I can\'t reach Ollama. Start Ollama (or install it from ollama.com), or switch to Hybrid/Online mode with a Gemini/OpenAI key.' : r.reason;
       this.logEntry({ kind: 'error', text: msg });
       this.say(msg, 'en');
       return;
@@ -357,7 +359,7 @@ ${prefs ? `KNOWN USER PREFERENCES (from memory vault):\n${prefs}\n` : ''}`;
     log.info(`llm → ${pid}:${model} (${this.lastRoute})`);
     const promptMode = this.noToolModels.has(`${pid}:${model}`);
     // Small local models drift into English: repeat the language rule right next to the request.
-    const userMsg: ChatMessage = { role: 'user', content: text + (lang === 'bn' && pid === 'ollama' ? '\n\n[Reply in Bangla (বাংলা script), playful and brief.]' : '') };
+    const userMsg: ChatMessage = { role: 'user', content: text + (lang === 'bn' && isLocalProvider(pid) ? '\n\n[Reply in Bangla (বাংলা script), playful and brief.]' : '') };
     // Continuous vision modes attach fresh frames to each request
     if (s.screenVision && this.d.latestScreen) { const img = await this.d.latestScreen(); if (img) { userMsg.images = [img]; userMsg.content += '\n[Attached: current screenshot of my screen]'; } }
     if (s.cameraVision && this.d.latestCamera) { const img = this.d.latestCamera(); if (img) { (userMsg.images ??= []).push(img); userMsg.content += '\n[Attached: current webcam frame]'; } }
@@ -365,9 +367,9 @@ ${prefs ? `KNOWN USER PREFERENCES (from memory vault):\n${prefs}\n` : ''}`;
 
     // Local small models get a focused tool subset (faster prompt processing, fewer wrong calls); cloud models get every allowed tool.
     const allowed = this.d.registry.list().filter((t) => this.allowedTool(t));
-    const offered = pid === 'ollama' ? selectTools(text, allowed) : allowed;
+    const offered = isLocalProvider(pid) ? selectTools(text, allowed) : allowed;
     const names = new Set(offered.map((t) => t.name));
-    const msgs: ChatMessage[] = [{ role: 'system', content: this.systemPrompt(lang) + (promptMode ? this.promptToolCatalog(offered) : '') }, ...this.history.slice(pid === 'ollama' ? -8 : -12), userMsg];
+    const msgs: ChatMessage[] = [{ role: 'system', content: this.systemPrompt(lang) + (promptMode ? this.promptToolCatalog(offered) : '') }, ...this.history.slice(isLocalProvider(pid) ? -8 : -12), userMsg];
     const tools = promptMode ? undefined : this.d.registry.toFunctionSchemas((t) => names.has(t.name));
     let logId: string | null = null;
 

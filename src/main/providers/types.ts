@@ -24,7 +24,7 @@ export interface ChatOptions {
 export interface ChatResult { content: string; toolCalls: ToolCall[]; raw?: unknown }
 
 export interface Provider {
-  id: 'ollama' | 'gemini' | 'openai';
+  id: 'ollama' | 'gemini' | 'openai' | 'anthropic' | 'llamacpp';
   chat(o: ChatOptions): Promise<ChatResult>;
   listModels(): Promise<string[]>;
   available(): Promise<boolean>;

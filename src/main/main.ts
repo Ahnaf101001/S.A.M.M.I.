@@ -28,7 +28,8 @@ import { scheduler, Scheduler } from './scheduler';
 import { initVault, writeNote, readNote, listMemories, forgetMemories, vaultRoot } from './vault';
 import { setEmbedder } from './tools/memory';
 import { stt } from './stt';
-import { ollama, gemini, openai } from './providers';
+import { ollama, gemini, openai, anthropic, llamacpp } from './providers';
+import { isLoopbackUrl } from './providers/llamacpp';
 import { tts } from './tts';
 import { stripWakeWord } from './lang';
 import { mentionsName, wakeAck, addressTerms } from './persona';
@@ -69,7 +70,8 @@ let shuttingDown = false;
 let rendererReady = false;
 let lastCameraFrame: { data: string; ts: number } | null = null;
 const cameraWaiters: ((d: string) => void)[] = [];
-const modelCache: Record<ProviderId, string[]> = { ollama: [], gemini: [], openai: [] };
+const modelCache: Record<ProviderId, string[]> = { ollama: [], gemini: [], openai: [], anthropic: [], llamacpp: [] };
+let llamacppOnline = false;
 let ollamaOnline = false;
 let internet = true;
 let warmedModel = '';
@@ -96,7 +98,7 @@ function emit(ev: HudEvent) {
 }
 
 function availability(): Availability {
-  return { ollama: ollamaOnline, gemini: !!getKey('GEMINI_API_KEY'), openai: !!getKey('OPENAI_API_KEY'), internet };
+  return { ollama: ollamaOnline, gemini: !!getKey('GEMINI_API_KEY'), openai: !!getKey('OPENAI_API_KEY'), anthropic: !!getKey('ANTHROPIC_API_KEY'), llamacpp: llamacppOnline, internet };
 }
 
 // ---------------------------------------------------------------- screen / camera capture
@@ -287,8 +289,11 @@ async function refreshModels() {
   ollamaOnline = await ollama.available();
   internet = loadSettings().networkMode === 'offline' ? false : await checkInternet();
   localStatus().then((m) => { mediaStatus = m; }).catch(() => {});
-  const [o, g, oa] = await Promise.all([ollama.listModels(), gemini.listModels(), openai.listModels()]);
-  modelCache.ollama = o; modelCache.gemini = g; modelCache.openai = oa;
+  llamacppOnline = await llamacpp.available();
+  const [o, g, oa, an, lc] = await Promise.all([ollama.listModels(), gemini.listModels(), openai.listModels(), internet ? anthropic.listModels() : Promise.resolve([] as string[]), llamacppOnline ? llamacpp.listModels() : Promise.resolve([] as string[])]);
+  modelCache.ollama = o; modelCache.gemini = g; modelCache.openai = oa; modelCache.anthropic = an; modelCache.llamacpp = lc;
+  // llama-server serves one model; use whatever it reports.
+  if (lc.length && !lc.includes(loadSettings().models.llamacpp)) updateSettings({ models: { ...loadSettings().models, llamacpp: lc[0] } });
   // Auto-detect: if the configured Ollama model isn't installed, pick the best installed chat model.
   const s = loadSettings();
   if (o.length && !o.includes(s.models.ollama) && !o.includes(s.models.ollama + ':latest')) {
@@ -313,7 +318,8 @@ function publicSettings(): PublicSettings {
   const m = s.media;
   return {
     provider: s.provider, models: s.models, availableModels: modelCache,
-    hasKey: { gemini: !!getKey('GEMINI_API_KEY'), openai: !!getKey('OPENAI_API_KEY') },
+    hasKey: { gemini: !!getKey('GEMINI_API_KEY'), openai: !!getKey('OPENAI_API_KEY'), anthropic: !!getKey('ANTHROPIC_API_KEY') },
+    llamacppOnline, llamacppUrl: s.llamacppUrl,
     sttProvider: s.sttProvider, ttsProvider: s.ttsProvider, ttsVoice: s.ttsVoice, voice: s.voice,
     ttsStatus: { kokoro: tts.kokoroStatus(), openai: !!getKey('OPENAI_API_KEY'), elevenlabs: !!getKey('ELEVENLABS_API_KEY'), order: tts.order('en') }, wakeWord: s.wakeWord, pushToTalk: s.pushToTalk,
     screenVision: s.screenVision, cameraVision: s.cameraVision, language: s.language, hotkey: s.hotkey, ollamaOnline, sttOnline: stt.ready, sttError: stt.error, ttsEngine: tts.lastEngine, ttsError: tts.lastError,
@@ -715,7 +721,7 @@ function registerIpc() {
     return { engine: a?.engine ?? 'system' };
   });
   ipcMain.handle('set-api-key', async (_e, provider: string, key: string) => {
-    const name: KeyName | undefined = provider === 'brave' ? 'BRAVE_API_KEY' : provider === 'elevenlabs' ? 'ELEVENLABS_API_KEY' : MEDIA_KEYS[provider];
+    const name: KeyName | undefined = provider === 'brave' ? 'BRAVE_API_KEY' : provider === 'elevenlabs' ? 'ELEVENLABS_API_KEY' : provider === 'anthropic' ? 'ANTHROPIC_API_KEY' : MEDIA_KEYS[provider];
     if (!name) throw new Error('unknown provider ' + provider);
     setEnvKey(name, key.trim());
     await refreshModels();
@@ -821,7 +827,7 @@ function registerIpc() {
 
 async function applySettingsPatch(patch: Partial<Settings>): Promise<PublicSettings> {
   const allowed: (keyof Settings)[] = ['provider', 'models', 'sttProvider', 'ttsProvider', 'ttsVoice', 'voice', 'wakeWord', 'pushToTalk', 'screenVision', 'cameraVision', 'language', 'hotkey', 'userName', 'addressAs', 'location',
-    'networkMode', 'thermalMode', 'ollamaKeepAlive', 'ollamaNumCtx', 'gpuUnloadTempC', 'media', 'remote', 'firstRunDone'];
+    'networkMode', 'thermalMode', 'ollamaKeepAlive', 'ollamaNumCtx', 'gpuUnloadTempC', 'media', 'remote', 'firstRunDone', 'llamacppUrl'];
   const clean: any = {};
   for (const k of allowed) if (k in patch) clean[k] = (patch as any)[k];
   if (clean.remote) {
@@ -832,6 +838,8 @@ async function applySettingsPatch(patch: Partial<Settings>): Promise<PublicSetti
     if (clean.remote.tls === false && loadSettings().remote.tls !== false) log.info('AUDIT remote: phone link encryption turned OFF by the user');
   }
   if (clean.networkMode && !['offline', 'online', 'hybrid'].includes(clean.networkMode)) delete clean.networkMode;
+  if ('llamacppUrl' in clean && (typeof clean.llamacppUrl !== 'string' || !isLoopbackUrl(clean.llamacppUrl))) delete clean.llamacppUrl; // local server only
+  if (clean.provider && !['ollama', 'gemini', 'openai', 'anthropic', 'llamacpp'].includes(clean.provider)) delete clean.provider;
   if (clean.thermalMode && !['cool', 'balanced', 'performance'].includes(clean.thermalMode)) delete clean.thermalMode;
   const before = loadSettings();
   if (clean.media) {

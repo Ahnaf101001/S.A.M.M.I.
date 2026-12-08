@@ -1,7 +1,8 @@
 // Offline / Online / Hybrid-Auto routing policy (pure functions — unit-tested).
 import type { NetworkMode, ProviderId } from '../shared/types';
+import { isLocalProvider } from '../shared/types';
 
-export interface Availability { ollama: boolean; gemini: boolean; openai: boolean; internet: boolean }
+export interface Availability { ollama: boolean; gemini: boolean; openai: boolean; anthropic?: boolean; llamacpp?: boolean; internet: boolean }
 export type Intent = 'system' | 'web' | 'media' | 'chat';
 
 const WEB_RE = /\b(news|latest|today'?s|tonight|this week|current(ly)?|right now|price|prices|rate|stock|score|weather|forecast|who won|release[sd]?|update[sd]?|search|google|look up|online|internet|website|link|url|trending|2025|2026|2027)\b|খবর|আজকের|দাম|আবহাওয়া|aj(ke)?r? (khobor|dam)/i;
@@ -16,39 +17,43 @@ export function classifyIntent(text: string): Intent {
   return 'chat';
 }
 
-const cloudOk = (p: ProviderId, a: Availability) => p !== 'ollama' && a.internet && a[p];
+const cloudOk = (p: ProviderId, a: Availability) => !isLocalProvider(p) && a.internet && !!a[p];
+const localOk = (p: ProviderId, a: Availability) => isLocalProvider(p) && !!a[p];
 
 /**
  * Decide which LLM provider handles a request.
- * - offline: only local Ollama, never the network.
+ * - offline: only a local engine (Ollama or llama.cpp on localhost), never the network.
  * - online:  cloud LLM (preferred cloud provider first); falls back to local only when no key / no internet.
  * - hybrid:  local for OS/system work (fast, private); cloud for web/time-sensitive questions when internet + key exist;
  *            otherwise the user's preferred provider, falling back to whatever is available.
  */
 export function resolveProvider(mode: NetworkMode, preferred: ProviderId, a: Availability, intent: Intent = 'chat'): { provider: ProviderId | null; reason: string } {
-  const clouds: ProviderId[] = [...new Set<ProviderId>([preferred !== 'ollama' ? preferred : 'gemini', 'gemini', 'openai'])].filter((p) => p !== 'ollama');
+  const clouds = [...new Set<ProviderId>([isLocalProvider(preferred) ? 'gemini' : preferred, 'gemini', 'openai', 'anthropic'])].filter((p) => !isLocalProvider(p));
+  const locals = [...new Set<ProviderId>([isLocalProvider(preferred) ? preferred : 'ollama', 'ollama', 'llamacpp'])];
   const firstCloud = clouds.find((p) => cloudOk(p, a)) ?? null;
-  if (mode === 'offline') return a.ollama ? { provider: 'ollama', reason: 'offline mode → local model' } : { provider: null, reason: 'Offline mode needs the local Ollama server, and it is not running. Start Ollama, or switch to Hybrid/Online mode.' };
+  const firstLocal = locals.find((p) => localOk(p, a)) ?? null;
+  const lname = (p: ProviderId) => (p === 'llamacpp' ? 'llama.cpp' : 'local model');
+  if (mode === 'offline') return firstLocal ? { provider: firstLocal, reason: `offline mode → ${lname(firstLocal)}` } : { provider: null, reason: 'Offline mode needs a local model (Ollama, or llama.cpp llama-server on this PC), and none is running. Start one, or switch to Hybrid/Online mode.' };
   if (mode === 'online') {
     if (firstCloud) return { provider: firstCloud, reason: 'online mode → cloud model' };
-    if (a.ollama) return { provider: 'ollama', reason: a.internet ? 'online mode but no cloud API key → local model' : 'online mode but no internet → local model' };
-    return { provider: null, reason: 'Online mode needs internet and a Gemini or OpenAI key (Settings), and no local model is available either.' };
+    if (firstLocal) return { provider: firstLocal, reason: a.internet ? 'online mode but no cloud API key → local model' : 'online mode but no internet → local model' };
+    return { provider: null, reason: 'Online mode needs internet and a Gemini, OpenAI or Anthropic key (Settings), and no local model is available either.' };
   }
   // hybrid
   if (intent === 'system' || intent === 'media') {
-    if (a.ollama) return { provider: 'ollama', reason: 'hybrid → local model for system task' };
+    if (firstLocal) return { provider: firstLocal, reason: `hybrid → ${lname(firstLocal)} for system task` };
     if (firstCloud) return { provider: firstCloud, reason: 'hybrid → local model offline, using cloud' };
   } else if (intent === 'web') {
     if (cloudOk(preferred, a)) return { provider: preferred, reason: 'hybrid → preferred cloud model for live info' };
     if (firstCloud) return { provider: firstCloud, reason: 'hybrid → cloud model for live info' };
-    if (a.ollama) return { provider: 'ollama', reason: 'hybrid → local model + web tools' };
+    if (firstLocal) return { provider: firstLocal, reason: 'hybrid → local model + web tools' };
   } else {
-    if (preferred === 'ollama' && a.ollama) return { provider: 'ollama', reason: 'hybrid → local model' };
+    if (localOk(preferred, a)) return { provider: preferred, reason: `hybrid → ${lname(preferred)}` };
     if (cloudOk(preferred, a)) return { provider: preferred, reason: 'hybrid → preferred cloud model' };
-    if (a.ollama) return { provider: 'ollama', reason: 'hybrid → local model (preferred provider unavailable)' };
+    if (firstLocal) return { provider: firstLocal, reason: 'hybrid → local model (preferred provider unavailable)' };
     if (firstCloud) return { provider: firstCloud, reason: 'hybrid → cloud model (local offline)' };
   }
-  return { provider: null, reason: 'No AI model is reachable: start Ollama for local AI, or add a Gemini/OpenAI key and connect to the internet.' };
+  return { provider: null, reason: 'No AI model is reachable: start Ollama (or llama.cpp) for local AI, or add a Gemini/OpenAI/Anthropic key and connect to the internet.' };
 }
 
 /** Tool domains that need the internet; disabled in Offline mode (and when there's no connection). */
