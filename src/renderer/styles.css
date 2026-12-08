@@ -44,8 +44,8 @@ html, body { font-family: "Segoe UI Variable Text", "Segoe UI", "Nirmala UI", "V
     background-size: 44px 44px;
     mask-image: radial-gradient(ellipse at center, black 30%, transparent 80%);
   }
-  .avatar { @apply rounded-full object-cover; box-shadow: 0 0 0 1.5px rgba(var(--cy) / 0.7), 0 0 16px rgba(var(--cy) / 0.35); }
-  .avatar-xs { @apply mr-1 inline-block h-4 w-4 rounded-full object-cover align-[-3px]; box-shadow: 0 0 0 1px rgba(var(--cy) / 0.6); }
+  .avatar { @apply rounded-full object-cover; border-radius: 50%; object-position: center top; box-shadow: 0 0 0 1.5px rgba(var(--cy) / 0.7), 0 0 16px rgba(var(--cy) / 0.35); }
+  .avatar-xs { @apply mr-1 inline-block h-4 w-4 rounded-full object-cover align-[-3px]; object-position: center top; box-shadow: 0 0 0 1px rgba(var(--cy) / 0.6); }
   .logo-mark {
     @apply h-7 w-7 rounded-full;
     background: radial-gradient(circle at 50% 50%, rgba(var(--cy) / 0.9) 0 18%, transparent 19% 38%, rgba(var(--cy) / 0.7) 39% 43%, transparent 44% 60%, rgba(var(--cy) / 0.35) 61% 64%, transparent 65%);
