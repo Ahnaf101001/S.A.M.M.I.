@@ -517,7 +517,8 @@ function registerIpc() {
     if (!full) return;
     if (reveal) shell.showItemInFolder(full); else await shell.openPath(full);
   });
-  ipcMain.handle('memory-report', async () => { const rep = await diagnoseMemory(); return { ...rep, series: ramStats.series(60) }; });
+  ipcMain.handle('memory-report', async () => { const rep = await diagnoseMemory(); return { ...rep, series: ramStats.series(60), snoozedUntil: scheduler.ramSnoozedUntil }; });
+  ipcMain.handle('snooze-ram', (_e, minutes: number) => { const until = scheduler.snoozeRam(Number(minutes) || 0); agent.logEntry({ kind: 'system', text: until ? `🔕 RAM alerts snoozed until ${new Date(until).toLocaleTimeString()}.` : '🔔 RAM alerts back on.' }); return until; });
   ipcMain.handle('optimize-memory', async () => {
     const before = latestReport();
     const n = await ollama.unloadAll(); warmedModel = '';

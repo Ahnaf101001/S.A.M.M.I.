@@ -144,6 +144,7 @@ export interface SammiBridge {
   unloadModels(): Promise<string[]>;
   memoryReport(): Promise<any>;
   optimizeMemory(): Promise<any>;
+  snoozeRam(minutes: number): Promise<number>;
   openMediaFolder(): Promise<void>;
   previewVoice(lang?: 'en' | 'bn'): Promise<{ engine: string }>;
   installKokoro(): Promise<{ ok: boolean; message: string }>;

@@ -653,6 +653,7 @@ function renderMemory(r: any) {
   $('memory').classList.remove('hidden');
   const lv = $('mem-level'); lv.textContent = r.ram.level; lv.className = 'rounded-full border px-2 py-0.5 text-[10px] uppercase tracking-widest ' + (LEVEL_CLS[r.ram.level] ?? '');
   $('mem-time').textContent = 'measured ' + new Date(r.ts).toLocaleTimeString();
+  if (r.snoozedUntil !== undefined) { snoozedUntil = r.snoozedUntil; syncSnooze(); }
   const cell = (k: string, v: string) => `<div class="rounded-lg border border-cyan-400/10 bg-black/30 px-2 py-1.5"><div class="text-[9px] uppercase tracking-widest text-slate-500">${k}</div><div class="text-white">${v}</div></div>`;
   $('mem-summary').innerHTML = cell('Used', `${r.ram.usedGB} / ${r.ram.totalGB} GB`) + cell('Free', `${r.ram.availGB} GB`) + cell('Usage', `${r.ram.percent}%`) +
     cell(r.commit ? 'Committed' : 'Peak', r.commit ? `${r.commit.usedGB} / ${r.commit.limitGB} GB` : `${r.stats.peakPercent}%`);
@@ -671,6 +672,9 @@ async function openMemory() {
   $('memory').classList.remove('hidden'); $('mem-advice').innerHTML = '<li>Measuring…</li>';
   try { renderMemory(await bridge.memoryReport()); } catch (e: any) { toast('Memory report failed: ' + (e?.message ?? e)); }
 }
+let snoozedUntil = 0;
+function syncSnooze() { $('mem-snooze').textContent = snoozedUntil > Date.now() ? `Alerts off until ${new Date(snoozedUntil).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} · resume` : 'Snooze 1 h'; }
+$('mem-snooze').addEventListener('click', async () => { snoozedUntil = await bridge.snoozeRam(snoozedUntil > Date.now() ? 0 : 60); syncSnooze(); });
 $('ram-card').addEventListener('click', openMemory);
 $('mem-refresh').addEventListener('click', openMemory);
 $('mem-close').addEventListener('click', () => $('memory').classList.add('hidden'));

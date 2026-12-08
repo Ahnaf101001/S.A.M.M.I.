@@ -67,6 +67,9 @@ export function ramAlertDecision(st: RamAlertState, percent: number, now: number
 
 export class Scheduler extends EventEmitter {
   private ramState: RamAlertState = { armed: true, lastAt: 0, lastLevel: '', aboveSince: 0 };
+  /** RAM alerts are silenced until this time (Snooze in the Memory panel). Telemetry and stats keep running. */
+  ramSnoozedUntil = 0;
+  snoozeRam(minutes: number) { this.ramSnoozedUntil = minutes > 0 ? Date.now() + minutes * 60_000 : 0; return this.ramSnoozedUntil; }
   private reminders: Reminder[] = [];
   private timer: NodeJS.Timeout | null = null;
   private lastAlert = new Map<string, number>();
@@ -108,7 +111,7 @@ export class Scheduler extends EventEmitter {
   onTelemetry(t: Telemetry) {
     const s = loadSettings();
     ramStats.record(t.ram.percent, t.ts);
-    if (s.routines.ramWatchdog) {
+    if (s.routines.ramWatchdog && Date.now() >= this.ramSnoozedUntil) {
       const d = ramAlertDecision(this.ramState, t.ram.percent, Date.now(), { ...RAM_ALERT_DEFAULTS, notifyAt: s.watchdog.ramPercent });
       if (d.notify) { log.warn(`watchdog: RAM ${t.ram.percent}% (${t.ram.usedGB}/${t.ram.totalGB} GB, ${d.level})`); this.emit('ram-alert', { telemetry: t, level: d.level }); }
     }

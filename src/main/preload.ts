@@ -29,6 +29,7 @@ const bridge: SammiBridge = {
   unloadModels: () => ipcRenderer.invoke('unload-models'),
   memoryReport: () => ipcRenderer.invoke('memory-report'),
   optimizeMemory: () => ipcRenderer.invoke('optimize-memory'),
+  snoozeRam: (minutes: number) => ipcRenderer.invoke('snooze-ram', minutes),
   openMediaFolder: () => ipcRenderer.invoke('open-media-folder'),
   previewVoice: (lang?: 'en' | 'bn') => ipcRenderer.invoke('tts-preview', lang ?? 'en'),
   installKokoro: () => ipcRenderer.invoke('install-voice'),

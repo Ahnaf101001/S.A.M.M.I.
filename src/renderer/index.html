@@ -349,9 +349,10 @@
           <div class="font-display text-[13px] font-semibold tracking-[0.3em] text-cyan-200">MEMORY</div>
           <span id="mem-level" class="rounded-full border px-2 py-0.5 text-[10px] uppercase tracking-widest"></span>
           <span id="mem-time" class="font-mono text-[10px] text-slate-500"></span>
-          <div class="ml-auto flex gap-2">
+          <div class="ml-auto flex gap-2 whitespace-nowrap text-[11px]">
             <button id="mem-refresh" class="toggle">Refresh</button>
             <button id="mem-optimize" class="toggle" title="Unload S.A.M.M.I.'s own local models and image-engine checkpoint. Other apps are never touched.">Optimize S.A.M.M.I.</button>
+            <button id="mem-snooze" class="toggle" title="Silence RAM alerts for one hour (monitoring continues)">Snooze 1 h</button>
             <button id="mem-resmon" class="toggle" title="Open Windows Resource Monitor">Resource Monitor</button>
             <button id="mem-close" class="toggle">✕</button>
           </div>
