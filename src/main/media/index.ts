@@ -7,7 +7,8 @@ import { Aspect, ASPECTS, aspectOf, sizeFor, composePrompt, saveMedia, resolveMe
 import { Quality, QUALITIES, targetSize, baseSize, ratioOf, imageDims } from './quality';
 import { comfyAvailable, a1111Available, comfyImage, comfyVideo, a1111Image, comfyUpscale, comfyImg2Img, comfyMasked, a1111Img2Img, padForOutpaint, cleanPad, Pad, SamplerTune, lanczosResize, ffmpegPath, storyboardVideo, storyboardShots, offlineSketch } from './local';
 import { applyProfile, cleanTune, UserProfile, USER_PROFILES } from './profile';
-import { cloudImage, cloudVideo, cloudKeys, freeImage, CloudImage, CloudVideo, cloudReferenceImage, type RefImage, type RefRole } from './cloud';
+import { comfyReferenceImage } from './conditioning';
+import { cloudImage, cloudVideo, cloudKeys, freeImage, CloudImage, CloudVideo, cloudReferenceImage, cloudEditImage, cloudVariation, openaiQuality, rolesOf, type RefImage, type RefRole } from './cloud';
 import { imageEngine } from './engine';
 import { checkPrompt, SAFE_NEGATIVE, MATURE_NEGATIVE, ADULT_GUARD, refusalLine } from './safety';
 import { isExcludedReal } from '../exclusion';
@@ -142,7 +143,7 @@ async function runStep(step: ImageStep, req: ImageRequest, a: ImageArgs, env: Me
     case 'cloud': {
       const provider: CloudImage = a.provider ?? m.cloudImage;
       env.note(`🎨 Generating with ${provider} ${m.imageModels[provider]}…`);
-      return cloudImage(provider, req, { model: m.imageModels[provider], signal: env.signal });
+      return cloudImage(provider, req, { model: m.imageModels[provider], signal: env.signal, quality: openaiQuality(a.quality) });
     }
     case 'free': {
       env.note('🎨 Generating with the free online engine (Pollinations · Flux, no key needed)…');
@@ -346,6 +347,10 @@ export interface EditArgs {
   pad?: Partial<Pad>;
   strength?: number;
   quality?: Quality;
+  /** Where to edit: the local engine (default, nothing leaves the PC) or a cloud provider (needs cloudConsent). */
+  engine?: 'local' | 'openai' | 'gemini';
+  /** The user agreed, for this request, to send this picture (and mask) to the chosen cloud provider. */
+  cloudConsent?: boolean;
   negative_prompt?: string; sampler?: string; scheduler?: string; steps?: number; cfg?: number; seed?: number; profile?: UserProfile;
 }
 
@@ -388,7 +393,8 @@ export async function editImage(a: EditArgs, env: MediaEnv): Promise<{ item: Med
   }
   const pad = cleanPad(a.pad);
   if (a.mode === 'outpaint' && !(pad.left + pad.top + pad.right + pad.bottom)) throw new Error('Choose how far to extend the picture (left / top / right / bottom).');
-  // the local engine only — edits never go to a cloud service
+  if (a.engine === 'openai' || a.engine === 'gemini') return cloudEdit(a, { buf, ext, name, dims }, pad, env);
+  // the local engine — nothing leaves the PC
   const st = await localStatus();
   if (!st.comfyui && !st.a1111) {
     if (!(st.installed && m.autoStartLocal)) throw new Error('Editing pictures needs the local image engine (ComfyUI or Forge) — install it in Settings → Media Studio.');
@@ -429,17 +435,104 @@ export async function editImage(a: EditArgs, env: MediaEnv): Promise<{ item: Med
   } finally { imageEngine.touch(); }
 }
 
+const MIME: Record<string, string> = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif' };
+
+/** Black-and-white mask (white = repaint) → the PNG OpenAI expects: transparent where it should repaint (Electron main only). */
+export async function maskToAlpha(mask: Buffer, w: number, h: number, signal?: AbortSignal): Promise<Buffer> {
+  const { nativeImage } = require('electron') as typeof import('electron');
+  const img = nativeImage.createFromBuffer(mask);
+  if (img.isEmpty()) throw new Error('The inpaint mask could not be read.');
+  const bgra = img.resize({ width: w, height: h, quality: 'good' }).toBitmap();
+  const out = Buffer.alloc(w * h * 4);
+  for (let i = 0; i < w * h; i++) {
+    const lum = (bgra[i * 4] + bgra[i * 4 + 1] + bgra[i * 4 + 2]) / 3;
+    out[i * 4 + 3] = lum > 127 ? 0 : 255; // white (repaint) → transparent
+  }
+  if (signal?.aborted) throw new Error('cancelled');
+  return nativeImage.createFromBitmap(out, { width: w, height: h }).toPNG();
+}
+
+/** Cloud edit (OpenAI images/edits or Gemini instruction edit). Uploads only with this request's consent; never Offline. */
+async function cloudEdit(a: EditArgs, src: { buf: Buffer; ext: string; name: string; dims: { width: number; height: number } }, pad: Pad, env: MediaEnv) {
+  const p = a.engine as 'openai' | 'gemini';
+  const label = p === 'openai' ? 'OpenAI' : 'Gemini';
+  if (!a.cloudConsent) throw new Error(`Editing on ${label} uploads this picture; tick "Send this picture" for this request first.`);
+  if (env.mode === 'offline') throw new Error(`Offline mode never uses ${label}. Edit on the local engine, or switch to Hybrid/Online.`);
+  if (a.mode === 'outpaint') throw new Error(`${label} editing here cannot extend the canvas; use the local engine for outpainting.`);
+  if (!cloudKeys()[p]) throw new Error(`${label} isn't set up: add its API key in Settings → Media Studio.`);
+  // uploaded pictures may show a real person: always the safe rules, whatever Mature mode says
+  const verdict = checkPrompt(a.prompt, { mature: false });
+  if (!verdict.ok) throw new MediaRefusal(refusalLine(env.lang, verdict.reason, true), verdict.reason!);
+  const m = loadSettings().media;
+  const quality: Quality = a.quality ?? 'standard';
+  const mask = a.mode === 'inpaint' && a.mask ? (p === 'openai' ? await maskToAlpha(a.mask, src.dims.width, src.dims.height, env.signal) : a.mask) : undefined;
+  env.note(`🎨 Sending ${src.name}${mask ? ' and its mask' : ''} to ${label} for editing (you approved this request)…`);
+  const res = await cloudEditImage(p, { buf: src.buf, mime: MIME[src.ext] ?? 'image/png' }, a.prompt, { model: m.imageModels[p], signal: env.signal, quality: openaiQuality(quality), mask, aspect: `${src.dims.width}:${src.dims.height}` });
+  const target = targetSize(quality === 'draft' ? 'standard' : quality, src.dims.width / src.dims.height);
+  const { res: out, report } = await fitToTarget(res, target, quality, env, 'cloud');
+  const params: MediaParams = { mode: a.mode, negative: a.negative_prompt, quality, source: a.data ? 'upload' : src.name, provider: p };
+  return { item: saveMedia('image', out, a.prompt + ` (edited on ${label})`, params), quality: report };
+}
+
+/** Variation of a picture (OpenAI dall-e-2 only — the only official variations endpoint). Consent required. */
+export async function variationImage(a: { file?: string; data?: Buffer; cloudConsent: boolean }, env: MediaEnv, fetchImpl?: typeof fetch): Promise<{ item: MediaItem; quality: QualityReport }> {
+  if (!a.cloudConsent) throw new Error('Variations upload this picture to OpenAI; tick "Send this picture" for this request first.');
+  if (env.mode === 'offline') throw new Error('Offline mode never uses OpenAI. Use Image → Image on the local engine for variations.');
+  if (!cloudKeys().openai) throw new Error('OpenAI isn\'t set up: add its API key in Settings → Media Studio.');
+  const full = a.data ? null : a.file ? resolveMediaFile(a.file) : null;
+  const buf = a.data ?? (full ? fs.readFileSync(full) : null);
+  if (!buf) throw new Error('Choose a picture first.');
+  env.note('🎨 Sending the picture to OpenAI dall-e-2 for a variation (you approved this request)…');
+  const res = await cloudVariation(buf, { signal: env.signal }, fetchImpl);
+  const { res: out, report } = await fitToTarget(res, { width: 1024, height: 1024 }, 'standard', env, 'cloud');
+  return { item: saveMedia('image', out, 'Variation' + (full ? ` of ${path.basename(full)}` : ''), { mode: 'variation', source: a.data ? 'upload' : path.basename(full!) }), quality: report };
+}
+
 /** Image-to-image: re-paint an existing picture with a prompt on the local engine (strength 0.2 = touch-up … 0.8 = reimagine). */
 export async function restyleImage(file: string, a: { prompt: string; strength?: number; quality?: Quality }, env: MediaEnv): Promise<{ item: MediaItem; quality: QualityReport }> {
   return editImage({ mode: 'img2img', file, prompt: a.prompt, strength: a.strength, quality: a.quality }, env);
 }
 
-// ------------------------------------------------------------------ reference-conditioned generation (cloud)
+// ------------------------------------------------------------------ reference-conditioned generation
+
+/** Local reference generation (ComfyUI + IP-Adapter). Works offline; refuses clearly when the parts are missing. */
+async function localReferenceImage(a: ReferenceArgs, env: MediaEnv, fetchImpl?: typeof fetch): Promise<{ item: MediaItem; quality: QualityReport }> {
+  const verdict = checkPrompt(a.prompt, { mature: false });
+  if (!verdict.ok) throw new MediaRefusal(refusalLine(env.lang, verdict.reason, true), verdict.reason!);
+  if (!a.refs.length) throw new Error('Add at least one reference picture.');
+  if (a.refs.length > 4) throw new Error('Use at most 4 reference pictures.');
+  const m = loadSettings().media;
+  const st = await localStatus();
+  if (!st.comfyui) {
+    if (!(st.installed && m.autoStartLocal && st.engineKind === 'comfyui')) throw new Error('Local reference pictures need ComfyUI running (Settings → Media Studio).');
+    if (!(await imageEngine.ensureRunning(env.note, 240_000, env.signal))) throw new Error('the local image engine did not start (see logs/image-engine.log)');
+  }
+  const eng = imageEngine.active ?? imageEngine.best();
+  const url = (await comfyAvailable(m.comfyUrl)) ? m.comfyUrl : eng?.url ?? m.comfyUrl;
+  const aspect = a.aspect ?? '1:1';
+  const quality: Quality = a.quality ?? 'standard';
+  const base = baseSize(eng?.manifest?.width ?? 768, ratioOf(aspect));
+  const req: ImageRequest = { prompt: composePrompt(a.prompt, m.style), negative: [a.negative_prompt ?? m.negativePrompt, SAFE_NEGATIVE].filter(Boolean).join(', '), aspect, width: base.width, height: base.height, steps: m.steps, seed: randSeed() };
+  const refs = a.refs.map((r) => {
+    if (!imageDims(r.buf)) throw new Error('One of the reference pictures is not a PNG, JPEG or WebP image.');
+    return { buf: r.buf, ext: r.buf.readUInt32BE(0) === 0x89504e47 ? 'png' : r.buf[0] === 0xff && r.buf[1] === 0xd8 ? 'jpg' : 'webp', roles: rolesOf(r.role) };
+  });
+  await env.freeGpu?.();
+  env.note(`🎨 Painting locally with ${refs.length} reference picture${refs.length > 1 ? 's' : ''} (ComfyUI + IP-Adapter, nothing uploaded)…`);
+  try {
+    const res = await comfyReferenceImage(url, req, refs, { checkpoint: m.comfyCheckpoint || eng?.manifest?.checkpoint || undefined, signal: env.signal, fetchImpl });
+    const { res: fitted, report } = await fitToTarget(res, targetSize(quality, ratioOf(aspect)), quality, env, 'local');
+    const params: MediaParams = { mode: 'references', negative: a.negative_prompt, aspect, quality, provider: 'local', source: `${refs.length} reference(s): ${refs.map((r) => r.roles.join('+')).join(', ')}` };
+    return { item: saveMedia('image', fitted, a.prompt + ' (from references, local)', params), quality: report };
+  } finally { imageEngine.touch(); }
+}
+
 
 export interface ReferenceArgs {
   prompt: string; negative_prompt?: string; aspect?: Aspect; quality?: Quality;
-  provider: 'openai' | 'gemini';
-  refs: { buf: Buffer; role: RefRole }[];
+  /** 'local' = ComfyUI with IP-Adapter on this PC (nothing uploaded); otherwise a cloud provider. */
+  provider: 'openai' | 'gemini' | 'local';
+  refs: { buf: Buffer; role: RefRole | RefRole[] }[];
   /** The user agreed, for this request, to send these pictures to the provider. Required. */
   cloudConsent: boolean;
 }
@@ -451,6 +544,7 @@ export interface ReferenceArgs {
  * and the report says what the provider painted natively and how it was enlarged.
  */
 export async function referenceImage(a: ReferenceArgs, env: MediaEnv, fetchImpl?: typeof fetch): Promise<{ item: MediaItem; quality: QualityReport }> {
+  if (a.provider === 'local') return localReferenceImage(a, env, fetchImpl);
   if (!a.cloudConsent) throw new Error('Sending pictures to a cloud service needs your OK for this request (tick "Send these pictures").');
   if (env.mode === 'offline') throw new Error('Reference generation uses OpenAI or Gemini, which needs Online or Hybrid mode. Offline, use Image → Image on the local engine.');
   const verdict = checkPrompt(a.prompt, { mature: false });
@@ -466,9 +560,9 @@ export async function referenceImage(a: ReferenceArgs, env: MediaEnv, fetchImpl?
   const aspect = a.aspect ?? '1:1';
   const quality: Quality = a.quality ?? 'standard';
   env.note(`🎨 Sending ${refs.length} reference picture${refs.length > 1 ? 's' : ''} to ${a.provider === 'openai' ? 'OpenAI' : 'Gemini'} (you approved this request)…`);
-  const res = await cloudReferenceImage(a.provider, a.prompt, refs, aspect, { model: m.imageModels[a.provider], signal: env.signal, negative: a.negative_prompt }, fetchImpl);
+  const res = await cloudReferenceImage(a.provider, a.prompt, refs, aspect, { model: m.imageModels[a.provider], signal: env.signal, negative: a.negative_prompt, quality: openaiQuality(quality) }, fetchImpl);
   const target = targetSize(quality, ratioOf(aspect));
   const { res: fitted, report } = await fitToTarget(res, target, quality, env, 'cloud');
-  const params: MediaParams = { mode: 'references', negative: a.negative_prompt, aspect, quality, source: `${refs.length} reference(s): ${refs.map((r) => r.role).join(', ')}` };
+  const params: MediaParams = { mode: 'references', negative: a.negative_prompt, aspect, quality, source: `${refs.length} reference(s): ${refs.map((r) => rolesOf(r.role).join('+')).join(', ')}` };
   return { item: saveMedia('image', fitted, a.prompt + ' (from references)', params), quality: report };
 }

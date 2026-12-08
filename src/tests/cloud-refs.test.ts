@@ -37,8 +37,8 @@ describe('reference prompt', () => {
   test('names each picture by its role and states the limits', () => {
     const t = referencePrompt('full-body portrait in the rain', ['character', 'outfit'], '9:16', 'blurry');
     assert.match(t, /9:16/);
-    assert.match(t, /Image 1 is the character: keep the same face shape, hairstyle/);
-    assert.match(t, /Image 2 is the outfit/);
+    assert.match(t, /Image 1 gives the primary character: keep the same overall identity/);
+    assert.match(t, /Image 2 gives the outfit/);
     assert.match(t, /Request: full-body portrait in the rain/);
     assert.match(t, /Avoid: blurry/);
     assert.match(t, /exact likeness is not guaranteed/);
@@ -56,7 +56,7 @@ describe('OpenAI adapter (mocked network)', () => {
     assert.equal(form.get('model'), 'gpt-image-1', 'a dall-e model is replaced: only gpt-image models take several pictures');
     assert.equal(form.getAll('image[]').length, 2);
     assert.equal(form.get('size'), '1024x1024');
-    assert.match(String(form.get('prompt')), /Image 2 is the outfit/);
+    assert.match(String(form.get('prompt')), /Image 2 gives the outfit/);
     assert.deepEqual(imageDims(r.buf), { width: 1024, height: 1024 });
   });
 
@@ -82,7 +82,7 @@ describe('Gemini adapter (mocked network)', () => {
     const body = JSON.parse(calls[0].init.body);
     const parts = body.contents[0].parts;
     assert.equal(parts.length, 3);
-    assert.match(parts[0].text, /Image 2 is the background/);
+    assert.match(parts[0].text, /Image 2 gives the background/);
     assert.equal(parts[2].inline_data.mime_type, 'image/jpeg');
     assert.deepEqual(body.generationConfig.responseModalities, ['TEXT', 'IMAGE']);
     assert.deepEqual(imageDims(r.buf), { width: 64, height: 64 });

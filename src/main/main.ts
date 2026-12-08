@@ -13,10 +13,13 @@ import { PERF, ollamaPolicy, shouldUnload } from './thermal';
 import { resolveProvider, checkInternet, Availability } from './modes';
 import { RemoteServer, lanAddresses, RemoteDevice } from './remote';
 import { ensureTls, shortFingerprint, compactFingerprint } from './tls';
-import { listMedia, resolveMediaFile, cloudKeys, generateImage, editImage, referenceImage, MediaEnv, MediaRefusal } from './media';
+import { listMedia, resolveMediaFile, cloudKeys, generateImage, editImage, referenceImage, variationImage, MediaEnv, MediaRefusal } from './media';
 import type { RefRole } from './media/cloud';
 import { localStatus, imageEngine } from './media';
 import { detectHardware, calibrate, Calibration, Hardware } from './media/engine';
+import { ENGINE_CAPS, routeImage, type EngineStates, type EngineId, type ImageOp, type RouteDecision } from './media/engines';
+import { detectConditioning, CONDITIONING_MANIFEST, CONDITIONING_VRAM_NOTE } from './media/conditioning';
+import { REF_ROLES } from './media/cloud';
 import { profileFlags } from './media/profile';
 import * as QRCode from 'qrcode';
 import { createLogger, closeLogger } from './logger';
@@ -452,11 +455,11 @@ async function studioGenerate(q: any): Promise<{ ok: boolean; item?: MediaItem; 
   const ac = new AbortController();
   studioAbort = ac;
   const num = (v: unknown) => (v === '' || v == null || !Number.isFinite(Number(v)) ? undefined : Number(v));
-  const mode = ['txt2img', 'img2img', 'inpaint', 'outpaint', 'references'].includes(q?.mode) ? q.mode : 'txt2img';
+  const mode = ['txt2img', 'img2img', 'inpaint', 'outpaint', 'references', 'variation'].includes(q?.mode) ? q.mode : 'txt2img';
   const common = { negative_prompt: typeof q?.negative === 'string' && q.negative.trim() ? q.negative.slice(0, 1000) : undefined, sampler: q?.sampler || undefined, scheduler: q?.scheduler || undefined, steps: num(q?.steps), cfg: num(q?.cfg), seed: num(q?.seed), profile: q?.profile || undefined };
   const prompt = String(q?.prompt ?? '').trim().slice(0, 2000);
   try {
-    if (prompt.length < 2) return { ok: false, message: 'Describe the picture first.' };
+    if (prompt.length < 2 && mode !== 'variation') return { ok: false, message: 'Describe the picture first.' };
     const env = await studioEnv(ac.signal);
     log.info(`studio ${mode}: ${prompt.slice(0, 120)}`);
     if (mode === 'txt2img') {
@@ -465,15 +468,15 @@ async function studioGenerate(q: any): Promise<{ ok: boolean; item?: MediaItem; 
       return { ok: true, item: out.item, quality: out.quality, message: `Done with the ${out.how}${out.quality.actual ? ` · ${out.quality.actual.width}×${out.quality.actual.height}` : ''}.` };
     }
     if (mode === 'references') {
-      const ROLES = ['character', 'outfit', 'style', 'background', 'pose', 'composition', 'general'];
       const list = Array.isArray(q?.refs) ? q.refs.slice(0, 4) : [];
-      const refs = list.map((r: any) => ({ buf: getReference(String(r?.ref ?? '')), role: (ROLES.includes(r?.role) ? r.role : 'general') as RefRole }));
+      const pickRoles = (r: any): RefRole[] => { const raw = Array.isArray(r?.roles) ? r.roles : [r?.role]; const ok = raw.filter((x: unknown) => REF_ROLES.includes(x as RefRole)) as RefRole[]; return ok.length ? [...new Set(ok)] : ['general']; };
+      const refs = list.map((r: any) => ({ buf: getReference(String(r?.ref ?? '')), role: pickRoles(r) }));
       if (!refs.length) return { ok: false, message: 'Add at least one reference picture.' };
       if (refs.some((r: { buf: Buffer | null }) => !r.buf)) return { ok: false, message: 'A reference picture has expired. Add it again.' };
-      if (q?.cloudConsent !== true) return { ok: false, message: 'Tick "Send these pictures" to allow this request to upload them.' };
-      const provider = q?.provider === 'gemini' ? 'gemini' : 'openai';
-      log.info(`studio references: ${refs.length} picture(s) → ${provider} (user consent for this request)`);
-      const out = await referenceImage({ prompt, negative_prompt: common.negative_prompt, aspect: q?.aspect || undefined, quality: q?.quality || undefined, provider, refs: refs as { buf: Buffer; role: RefRole }[], cloudConsent: true }, env);
+      const provider = q?.provider === 'gemini' ? 'gemini' : q?.provider === 'local' ? 'local' : 'openai';
+      if (provider !== 'local' && q?.cloudConsent !== true) return { ok: false, message: 'Tick "Send these pictures" to allow this request to upload them.' };
+      log.info(`studio references: ${refs.length} picture(s) → ${provider}${provider === 'local' ? ' (on this PC)' : ' (user consent for this request)'}`);
+      const out = await referenceImage({ prompt, negative_prompt: common.negative_prompt, aspect: q?.aspect || undefined, quality: q?.quality || undefined, provider, refs: refs as { buf: Buffer; role: RefRole[] }[], cloudConsent: provider !== 'local' }, env);
       agent.logEntry({ kind: 'system', text: out.item.prompt, tool: 'Media Studio · References', media: out.item });
       const qr = out.quality;
       return { ok: true, item: out.item, quality: qr, message: `Done${qr.actual ? ` · ${qr.actual.width}×${qr.actual.height}` : ''}${qr.native && qr.actual && (qr.native.width !== qr.actual.width) ? ` (painted ${qr.native.width}×${qr.native.height}, ${qr.method === 'ai-upscale' ? 'AI-upscaled' : 'resampled'})` : ''}.` };
@@ -484,7 +487,14 @@ async function studioGenerate(q: any): Promise<{ ok: boolean; item?: MediaItem; 
     if (refId && !data) return { ok: false, message: 'That reference picture has expired. Choose it again.' };
     const file = typeof q?.file === 'string' && q.file ? q.file : undefined;
     if (!data && !(file && resolveMediaFile(file))) return { ok: false, message: 'Pick a reference picture from the history or your PC first.' };
-    const out = await editImage({ mode, prompt, ...common, file: data ? undefined : file, data, mask: dataUrlBuf(q?.mask), pad: q?.pad, strength: num(q?.strength), quality: q?.quality || undefined }, env);
+    if (mode === 'variation') {
+      const out = await variationImage({ file: data ? undefined : file, data, cloudConsent: q?.cloudConsent === true }, env);
+      agent.logEntry({ kind: 'system', text: out.item.prompt, tool: 'Media Studio · Variation', media: out.item });
+      return { ok: true, item: out.item, quality: out.quality, message: 'Done · OpenAI dall-e-2 variation.' };
+    }
+    const engine = q?.editEngine === 'openai' || q?.editEngine === 'gemini' ? q.editEngine : 'local';
+    if (engine !== 'local') log.info(`studio ${mode} → ${engine} (user consent: ${q?.cloudConsent === true})`);
+    const out = await editImage({ mode, prompt, ...common, file: data ? undefined : file, data, mask: dataUrlBuf(q?.mask), pad: q?.pad, strength: num(q?.strength), quality: q?.quality || undefined, engine, cloudConsent: q?.cloudConsent === true }, env);
     agent.logEntry({ kind: 'system', text: out.item.prompt, tool: 'Media Studio · Studio', media: out.item });
     return { ok: true, item: out.item, quality: out.quality, message: `Done${out.quality.actual ? ` · ${out.quality.actual.width}×${out.quality.actual.height}` : ''}.` };
   } catch (e: any) {
@@ -493,6 +503,65 @@ async function studioGenerate(q: any): Promise<{ ok: boolean; item?: MediaItem; 
     log.warn('studio failed: ' + (e?.message ?? e));
     return { ok: false, message: String(e?.message ?? e).slice(0, 300) };
   } finally { if (studioAbort === ac) studioAbort = null; }
+}
+
+// ---------------------------------------------------------------- image engine router (Studio shows the choice and why)
+let conditioningCache: Awaited<ReturnType<typeof detectConditioning>> | null = null;
+async function engineStates(): Promise<EngineStates> {
+  const m = loadSettings().media;
+  const keys = cloudKeys();
+  const st = mediaStatus;
+  const comfyUp = st.comfyui || (st.installed && m.autoStartLocal && st.engineKind === 'comfyui');
+  const off = (k: string) => ({ available: !!keys[k], detail: keys[k] ? undefined : `no ${k} API key (Settings → Media Studio)` });
+  return {
+    comfyui: { available: comfyUp, running: st.comfyui, detail: comfyUp ? undefined : 'ComfyUI is not installed or not running', refsSupported: conditioningCache ? conditioningCache.refsSupported : undefined },
+    forge: { available: st.a1111, running: st.a1111, detail: st.a1111 ? undefined : 'Forge/A1111 is not running' },
+    openai: off('openai'), gemini: off('gemini'), stability: off('stability'), fal: off('fal'), replicate: off('replicate'), luma: off('luma'),
+    pollinations: { available: !!m.freeOnline, detail: m.freeOnline ? undefined : 'the free online engine is turned off' },
+    sketch: { available: true },
+  };
+}
+async function imageRoute(q: any): Promise<RouteDecision> {
+  const s = loadSettings();
+  const ops: ImageOp[] = ['txt2img', 'img2img', 'inpaint', 'outpaint', 'upscale', 'references', 'edit', 'variation'];
+  const op: ImageOp = ops.includes(q?.op) ? q.op : 'txt2img';
+  if (op === 'references' && !conditioningCache && mediaStatus.comfyui) conditioningCache = await detectConditioning(s.media.comfyUrl).catch(() => null);
+  const ids = Object.keys(ENGINE_CAPS);
+  const states = await engineStates();
+  let preferred: string = q?.preferred ?? 'auto';
+  // Studio's coarse choices map to the engine the real pipeline would use
+  if (preferred === 'local') preferred = states.comfyui?.available || !states.forge?.available ? 'comfyui' : 'forge';
+  if (preferred === 'cloud') preferred = s.media.cloudImage;
+  if (op === 'txt2img' && preferred === 'auto') {
+    // text-to-image in Auto uses the configured cloud provider only (Settings → Media Studio), as generateImage does
+    for (const id of ['openai', 'gemini', 'stability', 'fal', 'replicate', 'luma'] as const) if (id !== s.media.cloudImage) states[id] = { available: false, detail: `not the configured cloud provider (${s.media.cloudImage})` };
+  }
+  return routeImage({
+    op, refs: Number(q?.refs) || 0, mask: !!q?.mask, width: Number(q?.width) || undefined, height: Number(q?.height) || undefined,
+    mode: s.networkMode, internet: s.networkMode === 'offline' ? false : await checkInternet(),
+    preferred: (ids.includes(preferred) ? preferred : 'auto') as EngineId | 'auto', cloudConsent: q?.cloudConsent === true, vramMB: engineCal?.vramMB ?? 0,
+  }, states);
+}
+
+/**
+ * Describe a reference picture's visible traits for the chosen roles with the LOCAL vision model (Ollama), so the
+ * user can check what will be used. This is a text description only; generation conditions on the picture itself.
+ * Never sent to a cloud model.
+ */
+async function analyzeReference(id: string, roles: string[]): Promise<{ ok: boolean; text: string; model?: string }> {
+  const buf = getReference(id);
+  if (!buf) return { ok: false, text: 'That reference picture has expired. Add it again.' };
+  if (!(await ollama.available())) return { ok: false, text: 'Picture analysis uses the local vision model, and Ollama is not running.' };
+  const want = loadSettings().visionModels.ollama;
+  const models = await ollama.listModels();
+  const model = models.find((x) => x === want || x === want + ':latest') ?? models.find((x) => /vl|vision|llava|moondream|gemma3|minicpm-v/i.test(x));
+  if (!model) return { ok: false, text: `No local vision model is installed (for example: ollama pull ${want}).` };
+  const focus = roles.length ? roles.join(', ') : 'general';
+  const mime = buf.readUInt32BE(0) === 0x89504e47 ? 'image/png' : buf[0] === 0xff && buf[1] === 0xd8 ? 'image/jpeg' : 'image/webp';
+  try {
+    const r = await ollama.chat({ model, temperature: 0.2, messages: [{ role: 'user', content: `List the visible traits of this picture that matter for these reference roles: ${focus}. Cover only what is visible (face/hair/silhouette, garments/fabric/colour/footwear, accessories, setting/architecture/lighting/colour grading, camera angle/framing/pose) as relevant. Short bullet points, no guesses about identity.`, images: [`data:${mime};base64,${buf.toString('base64')}`] }] });
+    return { ok: true, text: r.content.trim().slice(0, 1500), model };
+  } catch (e: any) { return { ok: false, text: 'The local vision model failed: ' + String(e?.message ?? e).slice(0, 200) }; }
 }
 
 // ---------------------------------------------------------------- RAM alert (watchdog)
@@ -817,6 +886,13 @@ function registerIpc() {
       return { ok: false, message: String(e?.message ?? e).slice(0, 200) };
     }
   });
+  ipcMain.handle('image-route', async (_e, q: any) => imageRoute(q));
+  ipcMain.handle('image-conditioning', async () => {
+    const c = await detectConditioning(loadSettings().media.comfyUrl);
+    conditioningCache = c;
+    return { ...c, manifest: CONDITIONING_MANIFEST, vramNote: CONDITIONING_VRAM_NOTE, vramMB: engineCal?.vramMB ?? null };
+  });
+  ipcMain.handle('ref-analyze', async (_e, id: string, roles: string[]) => analyzeReference(String(id ?? ''), Array.isArray(roles) ? roles.map(String).slice(0, 13) : []));
   ipcMain.handle('studio-cancel', async () => { studioAbort?.abort('cancelled'); studioAbort = null; return true; });
   ipcMain.handle('studio-generate', async (_e, q: any) => studioGenerate(q));
   ipcMain.on('hide', () => win?.hide());

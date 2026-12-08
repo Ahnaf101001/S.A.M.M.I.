@@ -166,6 +166,9 @@ export interface SammiBridge {
   studioHistory(): Promise<MediaItem[]>;
   /** In-app reference picker: start folders, one folder's sub-folders and pictures (excluded folders never appear), and picking one picture. */
   refRoots(): Promise<{ label: string; path: string }[]>;
+  imageRoute(q: { op: string; refs?: number; mask?: boolean; width?: number; height?: number; preferred?: string; cloudConsent?: boolean }): Promise<{ engine: string | null; reason: string; upscale: boolean; native: number; considered: { id: string; ok: boolean; why: string }[] }>;
+  imageConditioning(): Promise<{ reachable: boolean; refsSupported: boolean; missing: string[]; ipadapterModels: string[]; clipVisionModels: string[]; controlnetModels: string[]; manifest: { id: string; what: string; source: string; licence: string; approxSize: string; folder: string; needed: string }[]; vramNote: string; vramMB: number | null }>;
+  refAnalyze(id: string, roles: string[]): Promise<{ ok: boolean; text: string; model?: string }>;
   refBrowse(dir: string): Promise<{ ok: boolean; dir: string; parent: string | null; entries: { name: string; path: string; kind: 'dir' | 'image'; bytes?: number }[]; truncated: boolean; message?: string }>;
   refPick(file: string): Promise<{ ok: boolean; ref?: string; url?: string; label?: string; width?: number; height?: number; message: string; reason?: string }>;
   calibrateImageEngine(): Promise<PublicSettings>;
@@ -179,9 +182,11 @@ export interface SammiBridge {
 
 /** One job from the Studio panel. Images travel as data URLs (reference picture, inpaint mask). */
 export interface StudioRequest {
-  mode: 'txt2img' | 'img2img' | 'inpaint' | 'outpaint' | 'references';
-  /** References mode: stored reference ids with roles, the cloud provider, and the user's consent to send them. */
-  refs?: { ref: string; role: string }[]; provider?: 'openai' | 'gemini'; cloudConsent?: boolean;
+  mode: 'txt2img' | 'img2img' | 'inpaint' | 'outpaint' | 'references' | 'variation';
+  /** References mode: stored reference ids with one or more roles, the engine, and the user's consent to send them (cloud only). */
+  refs?: { ref: string; role?: string; roles?: string[] }[]; provider?: 'openai' | 'gemini' | 'local'; cloudConsent?: boolean;
+  /** Edit modes: where to edit (local by default). Cloud needs cloudConsent for this request. */
+  editEngine?: 'local' | 'openai' | 'gemini';
   prompt: string; negative?: string; sampler?: string; scheduler?: string; steps?: number | ''; cfg?: number | ''; seed?: number | '';
   aspect?: string; quality?: string; profile?: string; engine?: 'auto' | 'local' | 'cloud';
   file?: string; /** Id from pickReference (temporary reference store). */ ref?: string; mask?: string; strength?: number; pad?: { left: number; top: number; right: number; bottom: number };

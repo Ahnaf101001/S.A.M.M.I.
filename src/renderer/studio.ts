@@ -12,7 +12,7 @@ export function initStudio(d: Deps) {
   let mode: Mode = 'txt2img';
   let busy = false;
   let ref: { file?: string; refId?: string; url: string; w: number; h: number; label: string } | null = null;
-  const refs: { refId: string; url: string; label: string; role: string }[] = []; // References mode
+  const refs: { refId: string; url: string; label: string; roles: string[]; note?: string }[] = []; // References mode
   let pkTarget: 'single' | 'multi' = 'single';
   let result: MediaItem | null = null;
   let showing: 'ref' | 'result' = 'ref';
@@ -28,20 +28,25 @@ export function initStudio(d: Deps) {
     document.querySelectorAll<HTMLButtonElement>('#studio-modes button').forEach((b) => b.classList.toggle('active', b.dataset.mode === m));
     const edit = m !== 'txt2img' && m !== 'references';
     const cloudRefs = m === 'references';
+    const variation = m === 'variation';
     document.querySelectorAll<HTMLElement>('.st-t2i').forEach((e) => e.classList.toggle('hidden', edit || (cloudRefs && !e.contains($('st-aspect')))));
     document.querySelector('.st-edit')!.classList.toggle('hidden', !edit);
     document.querySelector('.st-refs')!.classList.toggle('hidden', !cloudRefs);
     // local-engine controls don't apply to cloud reference generation: hide them rather than leave them inert
-    ['st-sampler', 'st-scheduler', 'st-steps', 'st-cfg', 'st-seed', 'st-profile'].forEach((id) => $(id).closest('label')?.classList.toggle('hidden', cloudRefs));
+    ['st-sampler', 'st-scheduler', 'st-steps', 'st-cfg', 'st-seed', 'st-profile'].forEach((id) => $(id).closest('label')?.classList.toggle('hidden', cloudRefs || variation));
+    document.querySelector('.st-edit-engine-row')!.classList.toggle('hidden', variation);
+    editConsentReset();
     if (cloudRefs) renderRefs();
     document.querySelector('.st-inpaint')!.classList.toggle('hidden', m !== 'inpaint');
     document.querySelector('.st-outpaint')!.classList.toggle('hidden', m !== 'outpaint');
-    document.querySelector('.st-strength')!.classList.toggle('hidden', m === 'outpaint');
+    document.querySelector('.st-strength')!.classList.toggle('hidden', m === 'outpaint' || variation);
+    if (m === 'outpaint' && $<HTMLSelectElement>('st-edit-engine').value !== 'local') $<HTMLSelectElement>('st-edit-engine').value = 'local'; // only the local engine extends the canvas
     const sv = $<HTMLInputElement>('st-strength');
     if (m === 'inpaint' && Number(sv.value) < 0.6) sv.value = '0.85';
     if (m === 'img2img' && Number(sv.value) > 0.8) sv.value = '0.45';
     strengthLabel();
-    $('st-go').textContent = m === 'txt2img' ? 'Generate' : m === 'references' ? 'Generate from references' : m === 'img2img' ? 'Re-paint' : m === 'inpaint' ? 'Inpaint' : 'Outpaint';
+    $('st-go').textContent = m === 'txt2img' ? 'Generate' : m === 'references' ? 'Generate from references' : m === 'img2img' ? 'Re-paint' : m === 'inpaint' ? 'Inpaint' : m === 'variation' ? 'Make a variation' : 'Outpaint';
+    void updateRoute();
     showing = edit && ref ? 'ref' : result ? 'result' : 'ref';
     layout();
   }
@@ -57,7 +62,41 @@ export function initStudio(d: Deps) {
     $('st-engine').textContent = `${local} · profile ${s.media.profile ?? 'auto'} · mature mode ${s.media.mature ? 'on (own pictures only)' : 'off'}`;
     const cal = s.media.calibration;
     $('st-steps-hint').textContent = cal ? `calibrated ${cal.steps}` : '';
-    $('st-local-note').textContent = mode === 'txt2img' ? 'Sampler, steps and CFG apply to local engines; cloud engines ignore them.' : mode === 'references' ? 'References are sent to the chosen provider only when you tick the box, for that one request.' : 'Edits run on the local engine only — nothing is uploaded.';
+    $('st-local-note').textContent = mode === 'txt2img' ? 'Sampler, steps and CFG apply to local engines; cloud engines ignore them.' : mode === 'references' ? 'Cloud providers get the pictures only when you tick the box, for that one request. "This PC" uploads nothing.' : mode === 'variation' ? 'Variations use OpenAI dall-e-2 (the only official variations API) and need your OK each time.' : 'Edits on "This PC" upload nothing; a cloud edit needs your OK each time.';
+  }
+
+  // ------------------------------------------------------------ edit engine, consent and route preview
+  const editEngine = () => (mode === 'variation' ? 'openai' : $<HTMLSelectElement>('st-edit-engine').value) as 'local' | 'openai' | 'gemini';
+  function editConsentReset() {
+    const eng = editEngine();
+    const cloud = (mode !== 'txt2img' && mode !== 'references') && eng !== 'local';
+    $('st-edit-consent-row').classList.toggle('hidden', !cloud);
+    $('st-edit-consent-row').classList.toggle('flex', cloud);
+    $<HTMLInputElement>('st-edit-consent').checked = false; // per request, per picture
+    const who = mode === 'variation' ? 'OpenAI (dall-e-2)' : eng === 'openai' ? 'OpenAI' : 'Google Gemini';
+    $('st-edit-consent-text').textContent = `Send this picture${mode === 'inpaint' && eng === 'openai' ? ' and its mask' : ''} to ${who} for this request`;
+  }
+  let routeSeq = 0;
+  async function updateRoute() {
+    const seq = ++routeSeq;
+    const s = d.settings();
+    const q: Parameters<typeof d.bridge.imageRoute>[0] = { op: 'txt2img' };
+    if (mode === 'txt2img') { q.op = 'txt2img'; q.preferred = $<HTMLSelectElement>('st-engine-pref').value || s?.media.engine || 'auto'; }
+    else if (mode === 'references') { const p = $<HTMLSelectElement>('st-refs-provider').value; q.op = 'references'; q.refs = refs.length; q.preferred = p === 'local' ? 'comfyui' : p || 'auto'; q.cloudConsent = $<HTMLInputElement>('st-refs-consent').checked; }
+    else if (mode === 'variation') { q.op = 'variation'; q.preferred = 'openai'; q.cloudConsent = $<HTMLInputElement>('st-edit-consent').checked; }
+    else {
+      const eng = editEngine();
+      q.op = eng === 'local' ? mode : mode === 'img2img' ? 'edit' : mode;
+      q.mask = mode === 'inpaint'; q.preferred = eng; q.cloudConsent = $<HTMLInputElement>('st-edit-consent').checked;
+    }
+    try {
+      const r = await d.bridge.imageRoute(q);
+      if (seq !== routeSeq) return;
+      const el = $('st-route');
+      el.textContent = (r.engine ? '→ ' : '✕ ') + r.reason + (r.engine && r.upscale ? ` · paints up to ${r.native}px natively; larger sizes are upscaled and labelled` : '');
+      el.style.color = r.engine ? '#94a3b8' : '#fda4af';
+      el.title = r.considered.map((c) => `${c.ok ? '✓' : '✕'} ${c.id}: ${c.why}`).join('\n');
+    } catch { /* preview only */ }
   }
 
   // ------------------------------------------------------------ stage layout
@@ -141,6 +180,7 @@ export function initStudio(d: Deps) {
   // ------------------------------------------------------------ reference picture
   function setRef(r: NonNullable<typeof ref>) {
     ref = r;
+    editConsentReset(); // a new picture needs a new OK
     img.onload = () => { if (!ref) return; ref.w = img.naturalWidth || ref.w; ref.h = img.naturalHeight || ref.h; resetMask(); showing = 'ref'; layout(); };
     img.src = r.url;
     if (mode === 'txt2img') setMode('img2img');
@@ -165,7 +205,7 @@ export function initStudio(d: Deps) {
     const r = await d.bridge.refPick(file).catch((e: any) => ({ ok: false, message: String(e?.message ?? e) } as any));
     if (!r.ok) { d.toast(r.message || 'That picture could not be used.'); return; }
     $('picker').classList.add('hidden');
-    if (pkTarget === 'multi') { refs.push({ refId: r.ref!, url: r.url!, label: r.label ?? 'picture', role: refs.length === 0 ? 'character' : refs.length === 1 ? 'outfit' : 'general' }); renderRefs(); return; }
+    if (pkTarget === 'multi') { refs.push({ refId: r.ref!, url: r.url!, label: r.label ?? 'picture', roles: [refs.length === 0 ? 'character' : refs.length === 1 ? 'outfit' : 'general'] }); renderRefs(); return; }
     setRef({ refId: r.ref, url: r.url!, w: r.width ?? 0, h: r.height ?? 0, label: r.label ?? 'picture' });
   }
   async function pickFile(target: 'single' | 'multi' = 'single') {
@@ -182,24 +222,54 @@ export function initStudio(d: Deps) {
   (window as any).__pkGo = pkGo; // capture-mode verification navigates the picker to its own test folder
 
   // ------------------------------------------------------------ references mode
-  const ROLES: [string, string][] = [['character', 'Character'], ['outfit', 'Outfit'], ['style', 'Style'], ['background', 'Background'], ['pose', 'Pose'], ['composition', 'Composition'], ['general', 'General']];
+  const ROLES: [string, string][] = [['character', 'Character'], ['face', 'Face'], ['hair', 'Hair'], ['outfit', 'Outfit'], ['accessories', 'Accessories'], ['background', 'Background'], ['pose', 'Pose'], ['composition', 'Composition'], ['lighting', 'Lighting'], ['palette', 'Palette'], ['style', 'Style'], ['environment', 'Environment'], ['general', 'General']];
   function renderRefs() {
     const list = $('st-refs-list');
-    list.innerHTML = refs.length ? refs.map((r, i) => `<div class="flex items-center gap-2 rounded-lg border border-slate-700/50 p-1"><img src="${d.esc(r.url)}" alt="" class="h-10 w-10 rounded object-cover" /><span class="w-6 text-center font-mono text-[11px] text-slate-500">${i + 1}</span><select data-role="${i}" class="select flex-1 text-[11px]">${ROLES.map(([v, l]) => `<option value="${v}"${v === r.role ? ' selected' : ''}>${l}</option>`).join('')}</select><button data-del="${i}" class="icon-btn" title="Remove">✕</button></div>`).join('') : '<div class="text-[11px] text-slate-500">No pictures yet.</div>';
-    list.querySelectorAll<HTMLSelectElement>('[data-role]').forEach((el) => el.addEventListener('change', () => { refs[Number(el.dataset.role)].role = el.value; }));
+    list.innerHTML = refs.length ? refs.map((r, i) => `<div class="rounded-lg border border-slate-700/50 p-1"><div class="flex items-center gap-2"><img src="${d.esc(r.url)}" alt="" class="h-10 w-10 rounded object-cover" /><span class="w-6 text-center font-mono text-[11px] text-slate-500">${i + 1}</span><div class="flex flex-1 flex-wrap gap-1">${ROLES.map(([v, l]) => `<button data-chip="${i}:${v}" class="rounded border px-1 text-[10px] ${r.roles.includes(v) ? 'border-cyan-300/70 text-cyan-200' : 'border-slate-700 text-slate-500'}">${l}</button>`).join('')}</div><button data-an="${i}" class="ghost-btn text-[10px]" title="Describe what this picture shows for its roles, with the local vision model (nothing uploaded)">Analyze</button><button data-del="${i}" class="icon-btn" title="Remove">✕</button></div>${r.note ? `<div class="mt-1 whitespace-pre-wrap text-[10px] text-slate-400">${d.esc(r.note)}</div>` : ''}</div>`).join('') : '<div class="text-[11px] text-slate-500">No pictures yet.</div>';
+    list.querySelectorAll<HTMLButtonElement>('[data-chip]').forEach((b) => b.addEventListener('click', () => {
+      const [i, v] = b.dataset.chip!.split(':'); const r = refs[Number(i)];
+      r.roles = r.roles.includes(v) ? r.roles.filter((x) => x !== v) : [...r.roles.filter((x) => x !== 'general'), v];
+      if (!r.roles.length) r.roles = ['general'];
+      renderRefs();
+    }));
+    list.querySelectorAll<HTMLButtonElement>('[data-an]').forEach((b) => b.addEventListener('click', async () => {
+      const r = refs[Number(b.dataset.an)]; b.disabled = true; r.note = 'Analyzing with the local vision model…'; renderRefs();
+      const a = await d.bridge.refAnalyze(r.refId, r.roles).catch((e) => ({ ok: false, text: String(e?.message ?? e) }));
+      r.note = (a.ok ? `Local vision (${(a as any).model ?? 'model'}) sees — for checking only; generation uses the picture itself:\n` : '') + a.text; renderRefs();
+    }));
     list.querySelectorAll<HTMLButtonElement>('[data-del]').forEach((b) => b.addEventListener('click', () => { refs.splice(Number(b.dataset.del), 1); renderRefs(); }));
     ($('st-refs-add') as HTMLButtonElement).disabled = refs.length >= 4;
     const keys = d.settings()?.mediaKeys ?? {};
     const sel = $<HTMLSelectElement>('st-refs-provider');
     const cur = sel.value;
-    const opts = ([['openai', 'OpenAI (gpt-image)'], ['gemini', 'Google Gemini (image)']] as const).filter(([k]) => keys[k]);
-    sel.innerHTML = opts.length ? opts.map(([v, l]) => `<option value="${v}">${l}</option>`).join('') : '<option value="">No OpenAI or Gemini key: add one in Settings → Media Studio</option>';
+    const opts: [string, string][] = [['local', 'This PC (ComfyUI + IP-Adapter, nothing uploaded)'], ...([['openai', 'OpenAI (gpt-image)'], ['gemini', 'Google Gemini (image)']] as [string, string][]).filter(([k]) => keys[k])];
+    sel.innerHTML = opts.map(([v, l]) => `<option value="${v}">${l}</option>`).join('');
     if (opts.some(([v]) => v === cur)) sel.value = cur;
-    $('st-refs-consent-text').textContent = `Send ${refs.length || 'these'} picture${refs.length === 1 ? '' : 's'} to ${sel.selectedOptions[0]?.value ? sel.selectedOptions[0].text.replace(/ \(.*/, '') : 'the provider'} for this request`;
+    const cloud = sel.value !== 'local';
+    $('st-refs-consent-row').classList.toggle('hidden', !cloud);
+    $('st-refs-consent-row').classList.toggle('flex', cloud);
+    $('st-refs-consent-text').textContent = `Send ${refs.length || 'these'} picture${refs.length === 1 ? '' : 's'} to ${sel.selectedOptions[0]?.text.replace(/ \(.*/, '') ?? 'the provider'} for this request`;
     $<HTMLInputElement>('st-refs-consent').checked = false; // consent is per request and per set of pictures
+    void updateRoute();
   }
+  async function checkConditioning() {
+    const el = $('st-cond'); el.classList.remove('hidden'); el.textContent = 'Asking ComfyUI…';
+    const c = await d.bridge.imageConditioning().catch((e) => null);
+    if (!c) { el.textContent = 'Could not check.'; return; }
+    const have = [c.ipadapterModels.length ? `IP-Adapter: ${c.ipadapterModels.join(', ')}` : '', c.clipVisionModels.length ? `CLIP-vision: ${c.clipVisionModels.join(', ')}` : '', c.controlnetModels.length ? `ControlNet: ${c.controlnetModels.join(', ')}` : ''].filter(Boolean);
+    el.innerHTML = `<div class="${c.refsSupported ? 'text-emerald-300' : 'text-amber-200'}">${c.refsSupported ? 'Local reference pictures are ready.' : 'Local reference pictures are not available yet.'}</div>`
+      + (have.length ? `<div>Installed: ${d.esc(have.join(' · '))}</div>` : '')
+      + (c.missing.length ? `<div>Missing: ${d.esc(c.missing.join('; '))}</div>` : '')
+      + (c.refsSupported ? '' : `<div class="mt-1 text-slate-300">What would be installed (nothing is downloaded unless you say so):</div><ul class="list-disc pl-4">${c.manifest.map((m) => `<li>${d.esc(m.what)} — ${d.esc(m.approxSize)}, ${d.esc(m.licence)}, into ${d.esc(m.folder)}<br><span class="text-slate-500">${d.esc(m.source)}</span></li>`).join('')}</ul><div class="mt-1 text-slate-500">${d.esc(c.vramNote)}</div><div class="mt-1 text-slate-300">To install them, ask Sammy (“install the IP-Adapter models”) and approve the download, or place the files in those folders yourself.</div>`);
+    void updateRoute();
+  }
+  $('st-cond-check').addEventListener('click', checkConditioning);
   $('st-refs-add').addEventListener('click', () => { if (refs.length < 4) void pickFile('multi'); });
   $('st-refs-provider').addEventListener('change', renderRefs);
+  $('st-refs-consent').addEventListener('change', () => void updateRoute());
+  $('st-edit-engine').addEventListener('change', () => { editConsentReset(); void updateRoute(); });
+  $('st-edit-consent').addEventListener('change', () => void updateRoute());
+  $('st-engine-pref').addEventListener('change', () => void updateRoute());
 
   // ------------------------------------------------------------ history
   async function loadHistory() {
@@ -251,7 +321,7 @@ export function initStudio(d: Deps) {
   async function go() {
     if (busy) return;
     const prompt = $<HTMLTextAreaElement>('st-prompt').value.trim();
-    if (prompt.length < 2) return d.toast('Describe the picture first.');
+    if (prompt.length < 2 && mode !== 'variation') return d.toast('Describe the picture first.');
     const num = (id: string) => { const v = $<HTMLInputElement>(id).value.trim(); return v === '' ? '' : Number(v); };
     const req: StudioRequest = {
       mode, prompt, negative: $<HTMLTextAreaElement>('st-negative').value.trim() || undefined,
@@ -261,14 +331,19 @@ export function initStudio(d: Deps) {
     };
     if (mode === 'references') {
       if (!refs.length) return d.toast('Add at least one reference picture.');
-      const provider = $<HTMLSelectElement>('st-refs-provider').value as 'openai' | 'gemini' | '';
-      if (!provider) return d.toast('Add an OpenAI or Gemini API key in Settings → Media Studio first.');
-      if (!$<HTMLInputElement>('st-refs-consent').checked) return d.toast('Tick "Send these pictures" to allow the upload for this request.');
-      req.refs = refs.map((r) => ({ ref: r.refId, role: r.role })); req.provider = provider; req.cloudConsent = true; req.aspect = $<HTMLSelectElement>('st-aspect').value;
+      const provider = $<HTMLSelectElement>('st-refs-provider').value as 'openai' | 'gemini' | 'local';
+      if (provider !== 'local' && !$<HTMLInputElement>('st-refs-consent').checked) return d.toast('Tick "Send these pictures" to allow the upload for this request.');
+      req.refs = refs.map((r) => ({ ref: r.refId, roles: r.roles })); req.provider = provider; req.cloudConsent = provider !== 'local'; req.aspect = $<HTMLSelectElement>('st-aspect').value;
     } else if (mode === 'txt2img') { req.aspect = $<HTMLSelectElement>('st-aspect').value; req.engine = ($<HTMLSelectElement>('st-engine-pref').value || undefined) as StudioRequest['engine']; }
     else {
       if (!ref) return d.toast('Pick a reference picture first.');
       if (ref.file) req.file = ref.file; else req.ref = ref.refId;
+      const eng = editEngine();
+      if (eng !== 'local') {
+        if (!$<HTMLInputElement>('st-edit-consent').checked) return d.toast('Tick "Send this picture" to allow the upload for this request.');
+        if (mode === 'inpaint' && eng === 'gemini') return d.toast('Gemini cannot use a painted mask. Choose OpenAI or This PC for inpainting.');
+        req.editEngine = mode === 'variation' ? undefined : eng; req.cloudConsent = true;
+      }
       req.strength = Number($<HTMLInputElement>('st-strength').value);
       if (mode === 'inpaint') { if (!maskDirty) return d.toast('Paint over the part to change first.'); req.mask = maskBmp.toDataURL('image/png'); }
       if (mode === 'outpaint') { const p = pad(); if (!(p.left + p.top + p.right + p.bottom)) return d.toast('Set how far to extend (left / top / right / bottom).'); req.pad = p; }
@@ -278,6 +353,7 @@ export function initStudio(d: Deps) {
     try {
       const r = await d.bridge.studioGenerate(req);
       if (mode === 'references') $<HTMLInputElement>('st-refs-consent').checked = false; // ask again next time
+      editConsentReset(); void updateRoute();
       $('st-status').textContent = r.message;
       if (r.ok && r.item) { result = r.item; showResult(); loadHistory(); }
       else if (!r.ok) d.toast(r.message.slice(0, 160));

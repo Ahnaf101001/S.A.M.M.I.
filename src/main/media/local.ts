@@ -78,7 +78,7 @@ export function comfyFirstOutput(hist: any, prefer: 'image' | 'video'): { filena
   return (prefer === 'video' ? all.find(isVid) : all.find((f) => !/\.(mp4|webm|mov)$/i.test(f.filename))) ?? all[0] ?? null;
 }
 
-async function comfyRun(url: string, graph: any, prefer: 'image' | 'video', timeoutMs: number, signal?: AbortSignal, onTick?: (s: number) => void) {
+export async function comfyRun(url: string, graph: any, prefer: 'image' | 'video', timeoutMs: number, signal?: AbortSignal, onTick?: (s: number) => void) {
   const base = trim(url);
   const r = await fetch(base + '/prompt', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ prompt: graph, client_id: 'sammi' }), signal });
   const j: any = await r.json().catch(() => ({}));
@@ -160,7 +160,7 @@ export function comfyUpscaleGraph(uploaded: string, target: { width: number; hei
   return g;
 }
 
-async function comfyUpload(url: string, buf: Buffer, ext: string, signal?: AbortSignal): Promise<string> {
+export async function comfyUpload(url: string, buf: Buffer, ext: string, signal?: AbortSignal): Promise<string> {
   const fd = new FormData();
   fd.append('image', new Blob([new Uint8Array(buf)], { type: ext === 'png' ? 'image/png' : 'image/jpeg' }), `sammi_in_${Date.now()}.${ext}`);
   fd.append('overwrite', 'true');
