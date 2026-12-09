@@ -18,17 +18,41 @@ export function toGeminiSchema(s: any): any {
   return out;
 }
 
+/** v4.7: every model the key can use, with its supported methods (the live source for the model registry). */
+/** Free check that a model answers on this key (countTokens is not billed). 404 → retired; `suggested` = Google's replacement. */
+export async function probeGeminiModel(model: string): Promise<{ ok: boolean; status: number; suggested?: string }> {
+  if (!getKey('GEMINI_API_KEY')) return { ok: false, status: 0 };
+  try {
+    const r = await fetch(`${API}/models/${encodeURIComponent(model)}:countTokens`, { method: 'POST', headers: hdr(), body: JSON.stringify({ contents: [{ parts: [{ text: 'hi' }] }] }), signal: AbortSignal.timeout(8000) });
+    if (r.ok) return { ok: true, status: r.status };
+    const t = await r.text();
+    return { ok: false, status: r.status, suggested: /use (?:models\/)?([a-z0-9][a-z0-9.\-]+[a-z0-9])\b/i.exec(t)?.[1] };
+  } catch { return { ok: false, status: 0 }; }
+}
+
+export async function listGeminiModels(): Promise<{ name: string; methods: string[]; displayName?: string }[]> {
+  if (!getKey('GEMINI_API_KEY')) return [];
+  try {
+    const out: { name: string; methods: string[]; displayName?: string }[] = [];
+    let page = '';
+    for (let i = 0; i < 5; i++) {
+      const r = await fetch(API + '/models?pageSize=200' + (page ? '&pageToken=' + encodeURIComponent(page) : ''), { headers: hdr(), signal: AbortSignal.timeout(8000) });
+      if (!r.ok) break;
+      const j: any = await r.json();
+      for (const m of j.models ?? []) out.push({ name: String(m.name).replace(/^models\//, ''), methods: m.supportedGenerationMethods ?? [], displayName: m.displayName });
+      page = j.nextPageToken ?? '';
+      if (!page) break;
+    }
+    return out;
+  } catch { return []; }
+}
+
 export const gemini: Provider = {
   id: 'gemini',
   async available() { return !!getKey('GEMINI_API_KEY'); },
 
   async listModels() {
-    if (!getKey('GEMINI_API_KEY')) return [];
-    try {
-      const r = await fetch(API + '/models?pageSize=200', { headers: hdr(), signal: AbortSignal.timeout(6000) });
-      const j: any = await r.json();
-      return (j.models ?? []).filter((m: any) => m.supportedGenerationMethods?.includes('generateContent') && /gemini/.test(m.name) && !/embedding|tts|image|aqa/.test(m.name)).map((m: any) => m.name.replace(/^models\//, ''));
-    } catch { return []; }
+    return (await listGeminiModels()).filter((m) => m.methods.includes('generateContent') && /gemini/.test(m.name) && !/embedding|tts|image|aqa/.test(m.name)).map((m) => m.name);
   },
 
   async chat(o: ChatOptions): Promise<ChatResult> {

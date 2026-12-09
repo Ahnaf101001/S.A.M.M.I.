@@ -34,3 +34,42 @@ export function shouldUnload(gpuTemp: number | null | undefined, policy: OllamaP
   if (gpuTemp == null || !modelsLoaded) return false;
   return gpuTemp >= policy.unloadAtC && now - lastUnloadTs > 120_000;
 }
+
+// ---------------------------------------------------------------- v4.7: unload hold with hysteresis
+/**
+ * After S.A.M.M.I. unloads its local model to protect the GPU (heat) or the PC (RAM), it must not load the model
+ * straight back. A hold blocks automatic pre-loading until conditions are clearly safe again:
+ *  - heat: the GPU stays at least `hysteresisC` below the unload limit for `stableMs`, and `minHoldMs` has passed;
+ *  - RAM:  usage falls `ramMarginPct` below the alert level.
+ * A question asked during a heat hold is still answered, on the CPU (Ollama num_gpu 0), so the GPU can cool.
+ */
+export interface UnloadHold { reason: '' | 'thermal' | 'ram'; since: number; coolSince: number }
+export interface HoldPolicy { unloadAtC: number; hysteresisC: number; minHoldMs: number; stableMs: number; ramAlertPct: number; ramMarginPct: number }
+export const NO_HOLD: UnloadHold = { reason: '', since: 0, coolSince: 0 };
+
+export function holdPolicy(unloadAtC: number, ramAlertPct: number): HoldPolicy {
+  return { unloadAtC, hysteresisC: 8, minHoldMs: 180_000, stableMs: 60_000, ramAlertPct, ramMarginPct: 5 };
+}
+
+export function startHold(reason: 'thermal' | 'ram', now = Date.now()): UnloadHold { return { reason, since: now, coolSince: 0 }; }
+
+/** Advance the hold with a new reading. Returns the new hold and whether it was released by this reading. */
+export function holdStep(h: UnloadHold, reading: { gpuTemp?: number | null; ramPct?: number | null }, p: HoldPolicy, now = Date.now()): { hold: UnloadHold; released: boolean } {
+  if (!h.reason) return { hold: h, released: false };
+  if (h.reason === 'thermal') {
+    const t = reading.gpuTemp;
+    if (t == null) return { hold: h, released: false };
+    const cool = t <= p.unloadAtC - p.hysteresisC;
+    const coolSince = cool ? (h.coolSince || now) : 0;
+    if (cool && now - coolSince >= p.stableMs && now - h.since >= p.minHoldMs) return { hold: NO_HOLD, released: true };
+    return { hold: { ...h, coolSince }, released: false };
+  }
+  const r = reading.ramPct;
+  if (r != null && r < p.ramAlertPct - p.ramMarginPct && now - h.since >= 30_000) return { hold: NO_HOLD, released: true };
+  return { hold: h, released: false };
+}
+
+/** Automatic pre-loading (warm-up) is allowed only without a hold. */
+export const canAutoWarm = (h: UnloadHold) => !h.reason;
+/** On-demand questions during a heat hold run on the CPU while the GPU is still above the resume temperature. */
+export const cpuOnlyNow = (h: UnloadHold, gpuTemp: number | null | undefined, p: HoldPolicy) => h.reason === 'thermal' && (gpuTemp == null || gpuTemp > p.unloadAtC - p.hysteresisC);

@@ -7,6 +7,10 @@ const policy = () => { const s = loadSettings(); return ollamaPolicy(s.thermalMo
 /** Largest context used per model since it was loaded — avoids reload thrash when prompt sizes vary. */
 const stickyCtx = new Map<string, number>();
 export function resetStickyCtx() { stickyCtx.clear(); }
+/** v4.7: true while a heat hold is active and the GPU is still hot → requests run on the CPU (num_gpu 0). */
+let cpuOnly: () => boolean = () => false;
+export function setOllamaCpuOnly(f: () => boolean) { cpuOnly = f; }
+const gpuOpt = () => (cpuOnly() ? { num_gpu: 0 } : {});
 
 export interface LoadedModel { name: string; sizeMB: number; vramMB: number; expiresAt: string }
 
@@ -15,6 +19,7 @@ export const ollama: Provider & {
   warm(model: string): Promise<{ ok: boolean; ms: number }>;
   loaded(): Promise<LoadedModel[]>;
   unloadAll(): Promise<string[]>;
+  unload(name: string): Promise<boolean>;
 } = {
   id: 'ollama',
 
@@ -36,7 +41,7 @@ export const ollama: Provider & {
     const p = policy();
     const ctx = contextTier(p.numCtx, 9000, stickyCtx.get(model)); // typical tool-calling prompt size
     stickyCtx.set(model, ctx);
-    const r = await fetch(base() + '/api/chat', { method: 'POST', body: JSON.stringify({ model, messages: [], keep_alive: p.keepAlive, options: { num_ctx: ctx } }), signal: AbortSignal.timeout(300000) });
+    const r = await fetch(base() + '/api/chat', { method: 'POST', body: JSON.stringify({ model, messages: [], keep_alive: p.keepAlive, options: { num_ctx: ctx, ...gpuOpt() } }), signal: AbortSignal.timeout(300000) });
     await r.text();
     return { ok: r.ok, ms: Date.now() - t0 };
   },
@@ -55,6 +60,16 @@ export const ollama: Provider & {
     await Promise.all(names.map((model) => fetch(base() + '/api/generate', { method: 'POST', body: JSON.stringify({ model, keep_alive: 0 }), signal: AbortSignal.timeout(10000) }).then((r) => r.text()).catch(() => '')));
     resetStickyCtx();
     return names;
+  },
+
+  /** Unload one model only (other Ollama work is left alone). Returns true if it was loaded. */
+  async unload(name: string) {
+    const loaded = (await this.loaded()).map((m) => m.name);
+    const hit = loaded.find((n) => n === name || n === name + ':latest');
+    if (!hit) return false;
+    await fetch(base() + '/api/generate', { method: 'POST', body: JSON.stringify({ model: hit, keep_alive: 0 }), signal: AbortSignal.timeout(10000) }).then((r) => r.text()).catch(() => '');
+    stickyCtx.delete(hit);
+    return true;
   },
 
   async embed(texts, model) {
@@ -77,7 +92,7 @@ export const ollama: Provider & {
     const chars = JSON.stringify(messages).length + (o.tools?.length ? JSON.stringify(o.tools).length : 0);
     const numCtx = contextTier(p.numCtx, chars, stickyCtx.get(o.model));
     stickyCtx.set(o.model, numCtx);
-    const body: any = { model: o.model, messages, stream: true, keep_alive: p.keepAlive, options: { temperature: o.temperature ?? 0.4, num_ctx: numCtx } };
+    const body: any = { model: o.model, messages, stream: true, keep_alive: p.keepAlive, options: { temperature: o.temperature ?? 0.4, num_ctx: numCtx, ...gpuOpt() } };
     if (o.tools?.length) body.tools = o.tools.map((t) => ({ type: 'function', function: t }));
     const r = await fetch(base() + '/api/chat', { method: 'POST', body: JSON.stringify(body), signal: o.signal });
     if (!r.ok) {

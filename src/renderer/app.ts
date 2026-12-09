@@ -1,4 +1,4 @@
-import type { SammiBridge, HudEvent, CoreState, LogEntry, Telemetry, ApprovalRequest, PublicSettings } from '../shared/types';
+import type { SammiBridge, HudEvent, CoreState, LogEntry, Telemetry, ApprovalRequest, PublicSettings, ServicesView } from '../shared/types';
 import { NeuralCore, STATE_STYLE } from './core';
 import { Mic, Speaker } from './audio';
 import { initStudio } from './studio';
@@ -51,6 +51,10 @@ const mic = Object.assign(new Mic({
       const r = await bridge.submitAudio(wav, mode);
       $('transcript').textContent = r.text ? `“${r.text}”` : '';
       if (mode === 'ptt' && !r.text) toast('I didn’t catch that.');
+      if (r.review && r.text) { // low-confidence transcript: let the user check it before anything runs
+        const ask = $<HTMLInputElement>('ask'); ask.value = r.text; ask.focus(); ask.select();
+        toast(`I may have misheard (${Math.round((r.confidence ?? 0) * 100)}% sure) — check the text and press Enter.`);
+      }
     } catch (e: any) {
       $('transcript').textContent = '';
       toast('Voice error: ' + (e?.message ?? e).toString().replace(/^Error invoking remote method '[^']+': /, '').slice(0, 160));
@@ -446,13 +450,14 @@ function syncSettings() {
 Speaking: ${speak}${s.ttsError && s.ttsEngine === 'system' ? ' — ' + s.ttsError : ''}`;
   document.querySelectorAll<HTMLButtonElement>('#seg-provider button').forEach((b) => b.classList.toggle('active', b.dataset.v === s.provider));
   opt($('m-ollama'), s.availableModels.ollama, s.models.ollama);
-  opt($('m-gemini'), s.availableModels.gemini.length ? s.availableModels.gemini : ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'], s.models.gemini);
+  opt($('m-gemini'), s.availableModels.gemini.length ? s.availableModels.gemini : [s.models.gemini], s.models.gemini); // live list only — retired ids are never offered
   opt($('m-openai'), s.availableModels.openai.length ? s.availableModels.openai : ['gpt-4o-mini', 'gpt-4o', 'gpt-4.1-mini'], s.models.openai);
   opt($('m-anthropic'), s.availableModels.anthropic?.length ? s.availableModels.anthropic : ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'], s.models.anthropic);
   renderKeyRow(s, 'anthropic');
   $('llamacpp-status').textContent = s.llamacppOnline ? `● online · ${s.models.llamacpp || 'model loaded'}` : '● not running';
   $('llamacpp-status').style.color = s.llamacppOnline ? '#6ee7b7' : '#94a3b8';
   if (document.activeElement !== $('set-llamacpp-url')) $<HTMLInputElement>('set-llamacpp-url').value = s.llamacppUrl ?? '';
+  if (s.llamacpp) { setToggle('tg-llama-manage', s.llamacpp.manage); if (document.activeElement !== $('sel-llama-ngl')) $<HTMLSelectElement>('sel-llama-ngl').value = s.llamacpp.gpuLayers; }
   $('ollama-status').textContent = s.ollamaOnline ? `● online · ${s.availableModels.ollama.length} models` : '● offline';
   $('ollama-status').style.color = s.ollamaOnline ? '#6ee7b7' : '#fb7185';
   renderKeyRow(s, 'gemini');
@@ -476,7 +481,30 @@ function showTab(tab: string) {
   document.querySelectorAll<HTMLButtonElement>('#settings-tabs .tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
   document.querySelectorAll<HTMLElement>('.tab-pane').forEach((p) => p.classList.toggle('hidden', p.dataset.pane !== tab));
 }
-document.querySelectorAll<HTMLButtonElement>('#settings-tabs .tab').forEach((b) => b.addEventListener('click', () => showTab(b.dataset.tab!)));
+document.querySelectorAll<HTMLButtonElement>('#settings-tabs .tab').forEach((b) => b.addEventListener('click', () => { showTab(b.dataset.tab!); if (b.dataset.tab === 'services') refreshServices(); }));
+
+// ---- v4.7 services panel
+const SVC_COLOR: Record<string, string> = { healthy: '#6ee7b7', running: '#6ee7b7', degraded: '#fbbf24', starting: '#7dd3fc', stopping: '#94a3b8', stopped: '#94a3b8', disabled: '#64748b', 'not-installed': '#64748b', unavailable: '#fb7185', failed: '#fb7185' };
+async function refreshServices() {
+  let v: ServicesView;
+  try { v = await bridge.servicesStatus(); } catch (e: any) { $('svc-rows').innerHTML = `<tr><td colspan="7" class="py-2 text-rose-300">${esc(String(e?.message ?? e))}</td></tr>`; return; }
+  $('svc-rows').innerHTML = v.services.map((r) => `<tr class="border-t border-white/5">
+    <td class="py-1">${esc(r.name)}${r.required ? '' : ' <span class="text-slate-500">(not needed now)</span>'}<div class="text-[10px] text-slate-500">${esc(r.reason)}</div></td>
+    <td style="color:${SVC_COLOR[r.state] ?? '#cbd5e1'}">● ${esc(r.state)}${r.restarts ? ` · ${r.restarts} restart${r.restarts > 1 ? 's' : ''}` : ''}</td>
+    <td>${r.owner === 'sammi' ? 'S.A.M.M.I.' : r.owner === 'external' ? 'already running' : '—'}</td>
+    <td>${[r.port, r.pid && 'pid ' + r.pid].filter(Boolean).join(' · ') || '—'}</td>
+    <td>${esc([r.model, r.detail, r.lastError && '⚠ ' + r.lastError].filter(Boolean).join(' · ') || '—')}</td>
+    <td>${r.ramMB ? r.ramMB + ' MB' : '—'}${r.vramMB ? ` · ${r.vramMB} MiB VRAM` : ''}</td>
+    <td>${r.state === 'failed' ? `<button class="ghost-btn" data-svc-retry="${esc(r.id)}">Retry</button>` : ''}</td></tr>`).join('');
+  $('svc-rows').querySelectorAll<HTMLButtonElement>('[data-svc-retry]').forEach((b) => b.addEventListener('click', async () => { b.disabled = true; await bridge.servicesRetry(b.dataset.svcRetry!); refreshServices(); }));
+  const vram = v.vram ? `GPU memory: ${v.vram.usedMiB} / ${v.vram.totalMiB} MiB used (${v.vram.freeMiB} free).` : '';
+  const hold = v.hold.reason ? ` <span class="text-amber-300">Model preloading paused (${v.hold.reason === 'thermal' ? 'GPU heat' : 'RAM'}) since ${new Date(v.hold.since).toLocaleTimeString()}.</span>` : '';
+  $('svc-models').innerHTML = `<div class="mb-1 text-[10px] uppercase tracking-wider text-slate-500">Loaded models</div>${v.models.length ? v.models.map((m) => `${esc(m.service)}: <b>${esc(m.model)}</b> — ${esc(m.owner)}${m.vramMB ? ` · ${m.vramMB} MiB VRAM` : ''}${m.ramMB ? ` · ${m.ramMB} MB RAM` : ''}`).join('<br>') : 'none'}${v.duplicates.map((d) => `<div class="text-amber-300">⚠ ${esc(d)}</div>`).join('')}<div class="mt-1 text-slate-400">${vram}${hold}</div>`;
+  $('svc-providers').innerHTML = `<div class="mb-1 text-[10px] uppercase tracking-wider text-slate-500">Cloud providers (free checks only)</div>` + v.providers.map((p) => `${esc(p.provider)}: <b>${esc(p.status)}</b>${p.models ? ` · ${p.models} models` : ''}${p.latencyMs ? ` · last answer ${p.latencyMs} ms` : ''}${p.lastError ? `<div class="text-[11px] text-slate-400">${esc(p.lastError)}</div>` : ''}`).join('<br>');
+}
+$('btn-svc-refresh').addEventListener('click', () => refreshServices());
+$('tg-llama-manage').addEventListener('click', () => applySettings({ llamacpp: { manage: !(settings?.llamacpp?.manage ?? true) } }).then(() => refreshServices()));
+$<HTMLSelectElement>('sel-llama-ngl').addEventListener('change', (e) => applySettings({ llamacpp: { gpuLayers: (e.target as HTMLSelectElement).value } }).then(() => toast('llama.cpp restarts with the new GPU setting')));
 
 // ---- network mode / thermal
 document.querySelectorAll<HTMLButtonElement>('#mode-switch button').forEach((b) => b.addEventListener('click', () => applySettings({ networkMode: b.dataset.mode })));
@@ -732,6 +760,7 @@ bridge.onEvent((ev: HudEvent) => {
     case 'speak': { const p = ev.payload as any; speaker.enqueue(p.text, p.lang); break; }
     case 'speak-audio': { const p = ev.payload as any; speaker.enqueue(p.text, p.lang, { b64: p.b64, mime: p.mime, playbackRate: p.playbackRate, engine: p.engine }); break; }
     case 'stop-speaking': speaker.stop(); renderState(); break;
+    case 'services': if (!$('settings').classList.contains('hidden') && !document.querySelector('[data-pane="services"]')!.classList.contains('hidden')) refreshServices(); break;
     case 'settings': {
       const first = !settings;
       settings = ev.payload as PublicSettings; syncSettings(); if (studio.isOpen()) studio.refresh();

@@ -9,7 +9,7 @@ import * as crypto from 'crypto';
 import type { HudEvent, PublicSettings, ProviderId, MediaItem } from '../shared/types';
 import { paths, ensureDir, PACKAGED, DATA } from './paths';
 import { loadSettings, updateSettings, setEnvKey, getKey, Settings, MEDIA_KEYS, KeyName, migrateEnvKeys, keysEncrypted } from './config';
-import { PERF, ollamaPolicy, shouldUnload } from './thermal';
+import { PERF, ollamaPolicy, NO_HOLD, holdPolicy, startHold, holdStep, cpuOnlyNow, canAutoWarm, type UnloadHold } from './thermal';
 import { resolveProvider, checkInternet, Availability } from './modes';
 import { RemoteServer, lanAddresses, RemoteDevice } from './remote';
 import { ensureTls, shortFingerprint, compactFingerprint } from './tls';
@@ -45,9 +45,17 @@ import { runCaptureDemo } from './capture';
 import { analyzeReferenceImage } from './media/analyze';
 import { checkKey, maskKey, CRED_PROVIDERS, type KeyCheck, type CredProvider } from './credentials';
 import { configureMemDiag, diagnoseMemory, toastText, ramStats, latestReport, type MemReport } from './memdiag';
+import { LlamaServerManager, discoverLlama, llamaDirs, resolveOllamaGguf, ollamaModelsDir, aliasFor, fitMargin, blobDigest, portFree, queryVram, gpuProcessMemory, type GgufRef } from './llamaserver';
+import { setLlamaCppRuntime } from './providers/llamacpp';
+import { setOllamaCpuOnly } from './providers/ollama';
+import { listGeminiModels, probeGeminiModel } from './providers/gemini';
+import { ServiceOrchestrator, planServices, type ServiceAdapter } from './services';
+import { providerHealth, pickGeminiModel, type ClassifiedError } from './providerHealth';
+import { isExcluded } from './exclusion';
+import type { ServicesView } from '../shared/types';
 
 const log = createLogger('main');
-const VERSION = '4.6.0';
+const VERSION = '4.7.0';
 const CAPTURE_MODE = process.argv.includes('--capture-screenshots');
 const START_HIDDEN = process.argv.includes('--hidden');
 const SHUTDOWN_CMD = process.argv.includes('--shutdown'); // "Stop S.A.M.M.I." shortcut of the installed app
@@ -82,6 +90,32 @@ let ollamaOnline = false;
 let internet = true;
 let warmedModel = '';
 let lastUnload = 0;
+// ---- v4.7: managed llama.cpp, unload hold (no reload while hot / RAM-starved), cloud-list cadence, Gemini registry
+const llamaMgr = new LlamaServerManager(() => path.join(paths.logs, 'llama-server.log'));
+llamaMgr.log = (m) => log.info(m);
+setLlamaCppRuntime({ url: () => (llamaMgr.owned && llamaMgr.state === 'running' ? llamaMgr.url : undefined), headers: () => llamaMgr.authHeader() });
+let unloadHold: UnloadHold = NO_HOLD;
+let lastGpuTemp: number | null = null;
+const holdPol = () => { const s = loadSettings(); return holdPolicy(ollamaPolicy(s.thermalMode, s).unloadAtC, s.watchdog.ramPercent); };
+setOllamaCpuOnly(() => cpuOnlyNow(unloadHold, lastGpuTemp, holdPol()));
+let cloudListedAt = 0;
+const geminiUnavailable = new Set<string>();
+const geminiProbed = new Set<string>();
+let geminiSuggested = '';
+let ollamaStartedMs = 0;
+let duplicateNoted = '';
+/** S.A.M.M.I.'s own Ollama models — the only ones it unloads automatically (other Ollama work is left alone). */
+const ownOllamaModels = () => { const s = loadSettings(); return [...new Set([s.models.ollama, s.visionModels.ollama, s.embedModel].filter(Boolean))]; };
+async function unloadOwnOllama(): Promise<string[]> {
+  const out: string[] = [];
+  for (const m of ownOllamaModels()) if (await ollama.unload(m).catch(() => false)) out.push(m);
+  if (out.length) warmedModel = '';
+  return out;
+}
+/** Ollama model store lookup, skipped entirely when OLLAMA_MODELS points into an excluded folder. */
+const resolveGguf = (name: string) => (isExcluded(ollamaModelsDir()) ? null : resolveOllamaGguf(name));
+// excluded folders are filtered out before any filesystem call (a hand-edited settings.json could name one)
+const llamaInstall = () => discoverLlama(llamaDirs(loadSettings().llamacpp.dir, paths.engines).filter((d) => !isExcluded(d)));
 let mediaStatus: Awaited<ReturnType<typeof localStatus>> = { comfyui: false, a1111: false, ffmpeg: false, installed: false, engineKind: null, engineDir: null, autoStart: true };
 let engineCal: (Calibration & Hardware) | null = null;
 let engineInstalling = false;
@@ -152,6 +186,7 @@ const agent = new Agent({
   latestScreen: async () => { try { return await captureScreen('active'); } catch { return null; } },
   latestCamera: () => (lastCameraFrame && Date.now() - lastCameraFrame.ts < 5000 ? lastCameraFrame.data : null),
   availability,
+  onProviderError: (p, c, m) => onProviderError(p, c, m),
 });
 
 // ---------------------------------------------------------------- companion app API (LAN; off by default)
@@ -244,18 +279,102 @@ function applyGpuPreference() {
   if (want !== (BOOT_THERMAL !== 'performance')) agent.logEntry({ kind: 'system', text: `HUD rendering will move to the ${want ? 'power-saving (integrated)' : 'high-performance'} GPU after the next restart.` });
 }
 
-async function thermalGuard(gpuTemp: number | null | undefined) {
+/**
+ * v4.7 heat/RAM guard with hysteresis. Over the limit: unload S.A.M.M.I.'s own Ollama models (and move an owned
+ * llama.cpp server to the CPU) and start a hold. While the hold lasts nothing is pre-loaded onto the GPU again; a question
+ * is still answered, on the CPU. The hold ends only after the GPU stays well below the limit (or RAM recovers).
+ */
+async function thermalGuard(gpuTemp: number | null | undefined, ramPct?: number | null) {
+  if (gpuTemp != null) lastGpuTemp = gpuTemp;
   const s = loadSettings();
   const pol = ollamaPolicy(s.thermalMode, s);
+  const hp = holdPol();
+  const was = unloadHold.reason;
+  const step = holdStep(unloadHold, { gpuTemp, ramPct }, hp);
+  unloadHold = step.hold;
+  if (step.released) {
+    const text = was === 'thermal' ? `🌡 GPU cooled to ${gpuTemp}°C — the local model may use the GPU again.` : `RAM is back to ${ramPct}% — the local model may preload again.`;
+    log.info('unload hold released: ' + text);
+    agent.logEntry({ kind: 'system', text });
+    if (was === 'thermal' && llamaMgr.owned && llamaMgr.gpuLayersUsed === '0' && agent.state === 'idle') restartLlama('GPU cooled', loadSettings().llamacpp.gpuLayers).catch(() => {});
+  }
   if (gpuTemp == null || gpuTemp < pol.unloadAtC || Date.now() - lastUnload < 120_000) return;
+  if (unloadHold.reason === 'thermal') return; // already holding: nothing goes back on the GPU automatically
   const loaded = await ollama.loaded();
-  if (!shouldUnload(gpuTemp, pol, loaded.length > 0, lastUnload)) return;
+  const own = loaded.filter((m) => ownOllamaModels().some((o) => m.name === o || m.name === o + ':latest'));
+  const llamaGpu = llamaMgr.owned && llamaMgr.gpuLayersUsed !== '0';
+  if (!own.length && !llamaGpu) return;
   lastUnload = Date.now();
-  const names = await ollama.unloadAll();
-  warmedModel = '';
-  const msg = `GPU at ${gpuTemp}°C (limit ${pol.unloadAtC}°C in ${s.thermalMode} mode) — unloaded ${names.join(', ')} from VRAM to cool down. It reloads automatically on your next question.`;
+  unloadHold = startHold('thermal');
+  const resume = pol.unloadAtC - hp.hysteresisC;
+  const names = own.length ? await unloadOwnOllama() : [];
+  let movedLlama = false;
+  if (llamaGpu && agent.state === 'idle') { await restartLlama(`GPU at ${gpuTemp}°C`, '0').catch(() => {}); movedLlama = true; }
+  const what = [...names, ...(movedLlama ? [`llama.cpp (${llamaMgr.alias}, now on the CPU)`] : [])].join(', ') || 'nothing (busy — retried next reading)';
+  const msg = `GPU at ${gpuTemp}°C (limit ${pol.unloadAtC}°C in ${s.thermalMode} mode) — unloaded ${what} from the GPU. Nothing is loaded back onto the GPU until it stays below ${resume}°C for a minute (at least 3 minutes); questions meanwhile run on the CPU.`;
   log.warn('thermal guard: ' + msg);
   agent.logEntry({ kind: 'system', text: '🌡 ' + msg });
+}
+
+async function restartLlama(reason: string, gpuLayers: string) {
+  if (!llamaMgr.owned) return;
+  log.info(`llama.cpp restart (${reason}) with -ngl ${gpuLayers}`);
+  await llamaMgr.stop();
+  await startLlama(gpuLayers);
+}
+
+/** Is a llama-server that S.A.M.M.I. did not start answering at the configured address? (reused, never duplicated) */
+async function llamaExternalHealthy(): Promise<boolean> {
+  if (llamaMgr.owned) return false;
+  try { const r = await fetch(loadSettings().llamacppUrl.replace(/\/+$/, '') + '/health', { signal: AbortSignal.timeout(1500) }); if (!r.ok) return false; const j: any = await r.json().catch(() => ({})); return !j.status || j.status === 'ok'; } catch { return false; }
+}
+
+/** Model file a llama-server reports (/props model_path) → Ollama blob digest, to detect the same model loaded twice. */
+async function llamaServedModel(): Promise<{ path: string; digest: string; alias: string } | null> {
+  const base = llamaMgr.owned ? llamaMgr.url : loadSettings().llamacppUrl.replace(/\/+$/, '');
+  try {
+    const j: any = await (await fetch(base + '/props', { headers: llamaMgr.authHeader(), signal: AbortSignal.timeout(2000) })).json();
+    const p = String(j.model_path ?? '');
+    return { path: p, digest: blobDigest(p), alias: String(j.model_alias ?? j.default_generation_settings?.model ?? '') };
+  } catch { return null; }
+}
+
+/** Start S.A.M.M.I.'s own llama-server (reuses a healthy external one instead). */
+async function startLlama(gpuOverride?: string): Promise<{ ok: boolean; error?: string }> {
+  const s = loadSettings(); const L = s.llamacpp;
+  const inst = llamaInstall();
+  if (inst && isExcluded(inst.dir)) return { ok: false, error: 'the llama.cpp folder is inside an excluded folder' };
+  if (!inst) return { ok: false, error: `llama-server.exe not found in ${llamaDirs(L.dir, paths.engines).join(' or ')}` };
+  if (await llamaExternalHealthy()) { log.info('llama.cpp: a server is already running at ' + s.llamacppUrl + ' — reusing it'); return { ok: true }; }
+  let model: GgufRef | null = null;
+  if (L.model) {
+    if (isExcluded(L.model)) return { ok: false, error: 'the model file is inside an excluded folder' };
+    try { const st = fs.statSync(L.model); model = { path: L.model, digest: blobDigest(L.model), sizeBytes: st.size, source: 'file' }; } catch { return { ok: false, error: `model file not found: ${L.model}` }; }
+  } else model = resolveGguf(s.models.ollama);
+  if (!model) return { ok: false, error: `no GGUF file found for "${s.models.ollama}" (pull it with Ollama, or set a model file)` };
+  if (isExcluded(model.path)) return { ok: false, error: 'the model file is inside an excluded folder' };
+  let port = L.port;
+  if (!(await portFree(port))) { port = 0; for (let p = L.port + 1; p <= L.port + 20; p++) if (await portFree(p)) { port = p; break; } }
+  if (!port) return { ok: false, error: `ports ${L.port}–${L.port + 20} are all in use` };
+  if (port !== L.port) log.info(`llama.cpp: port ${L.port} is used by another program — using ${port}`);
+  // exclusive model: never keep the same weights in Ollama and llama.cpp at once
+  if (L.exclusive && model.source === 'ollama' && await ollama.unload(s.models.ollama).catch(() => false)) {
+    warmedModel = '';
+    agent.logEntry({ kind: 'system', text: `Unloaded ${s.models.ollama} from Ollama — llama.cpp serves the same model now, so it isn't kept in memory twice.` });
+  }
+  if (!inst.cuda) log.warn('llama.cpp: CUDA DLLs (ggml-cuda, cudart64_*, cublas64_*) not found next to llama-server.exe — it will run on the CPU');
+  const gpuLayers = gpuOverride ?? (unloadHold.reason === 'thermal' ? '0' : L.gpuLayers);
+  const r = await llamaMgr.start({ install: inst, model, alias: aliasFor(L.model ? '' : s.models.ollama, model.path), port, ctx: L.ctx, gpuLayers, marginMiB: fitMargin(s.thermalMode, L.fitMarginMiB) });
+  if (r.ok) {
+    llamacppOnline = true;
+    const b = await llamaMgr.bench();
+    const off = llamaMgr.offload;
+    const used = llamaMgr.vramOwnMiB ?? (llamaMgr.vramBefore && llamaMgr.vramAfter ? llamaMgr.vramAfter.usedMiB - llamaMgr.vramBefore.usedMiB : null);
+    const text = `llama.cpp ready (${llamaMgr.alias}) in ${(llamaMgr.startMs / 1000).toFixed(1)} s · ${off ? `${off.gpu}/${off.total} layers on the GPU` : 'CPU'}${used != null ? ` · ${used} MiB VRAM` : ''}${b ? ` · ${b.tokensPerSec} tokens/s` : ''} · port ${llamaMgr.port}, this PC only, key-protected.`;
+    log.info(text);
+    agent.logEntry({ kind: 'system', text });
+  }
+  return r;
 }
 
 // TTS: every sentence is synthesised by Sammy's voice pipeline (tts.ts) in order; null → HUD falls back to a Windows voice.
@@ -279,11 +398,11 @@ function hudEmit(ev: HudEvent) {
 // ---------------------------------------------------------------- settings
 /** Installed copies have no Start-SAMMI.ps1: start `ollama serve` ourselves (thermal-friendly env) when Ollama is installed but not running. */
 let ollamaChild: ChildProcess | null = null;
-async function ensureOllama() {
-  if (await ollama.available()) return;
-  const candidates = [path.join(process.env.LOCALAPPDATA ?? '', 'Programs', 'Ollama', 'ollama.exe'), path.join(process.env.ProgramFiles ?? 'C:\\Program Files', 'Ollama', 'ollama.exe')];
-  const exe = candidates.find((c) => fs.existsSync(c));
-  if (!exe) { log.info('Ollama not installed - local AI unavailable (cloud providers still work)'); return; }
+const ollamaExe = () => [path.join(process.env.LOCALAPPDATA ?? '', 'Programs', 'Ollama', 'ollama.exe'), path.join(process.env.ProgramFiles ?? 'C:\\Program Files', 'Ollama', 'ollama.exe')].find((c) => fs.existsSync(c));
+async function ensureOllama(): Promise<{ ok: boolean; error?: string }> {
+  if (await ollama.available()) return { ok: true };
+  const exe = ollamaExe();
+  if (!exe) { log.info('Ollama not installed - local AI unavailable (cloud providers still work)'); return { ok: false, error: 'Ollama is not installed' }; }
   const s = loadSettings();
   const pol = ollamaPolicy(s.thermalMode, s);
   const env = { ...process.env, OLLAMA_KEEP_ALIVE: process.env.OLLAMA_KEEP_ALIVE ?? pol.keepAlive, OLLAMA_NUM_PARALLEL: '1', OLLAMA_MAX_LOADED_MODELS: '1', OLLAMA_FLASH_ATTENTION: '1' };
@@ -291,18 +410,121 @@ async function ensureOllama() {
     ollamaChild = spawn(exe, ['serve'], { env, windowsHide: true, stdio: 'ignore' });
     ollamaChild.on('exit', () => { ollamaChild = null; });
     log.info(`started Ollama (${exe}, pid ${ollamaChild.pid}) - it will be stopped on shutdown`);
-  } catch (e) { log.warn('could not start Ollama: ' + (e as Error).message); }
+  } catch (e) { log.warn('could not start Ollama: ' + (e as Error).message); return { ok: false, error: (e as Error).message }; }
+  const t0 = Date.now();
+  while (Date.now() - t0 < 30_000) { if (await ollama.available()) { ollamaStartedMs = Date.now() - t0; return { ok: true }; } if (!ollamaChild) break; await new Promise((r) => setTimeout(r, 500)); }
+  return { ok: false, error: 'Ollama did not answer within 30 s' };
 }
 
-async function refreshModels() {
+// ---------------------------------------------------------------- v4.7 service orchestrator
+const svcPlan = () => {
+  const s = loadSettings();
+  return planServices({
+    mode: s.networkMode, provider: s.provider, sttProvider: s.sttProvider,
+    hasCloudKey: !!(getKey('GEMINI_API_KEY') || getKey('OPENAI_API_KEY') || getKey('ANTHROPIC_API_KEY')),
+    llamaInstalled: !!llamaInstall(), llamaManage: s.llamacpp.manage, remoteEnabled: s.remote.enabled, imageAutoStart: s.media.autoStartLocal,
+  });
+};
+const svcAdapters: ServiceAdapter[] = [
+  { id: 'backend', name: 'S.A.M.M.I. core', installed: () => true, health: async () => ({ ok: true }), owned: () => true, pid: () => process.pid },
+  {
+    id: 'ollama', name: 'Ollama', installed: () => !!ollamaExe() || ollamaOnline,
+    health: async () => { const ok = await ollama.available(); ollamaOnline = ok; return { ok, port: 11434 }; },
+    start: () => ensureOllama(), owned: () => !!ollamaChild, pid: () => ollamaChild?.pid, startMs: () => ollamaStartedMs || undefined,
+    stop: async () => { if (ollamaChild?.pid) { await unloadOwnOllama().catch(() => {}); try { execFileSync('taskkill', ['/T', '/F', '/PID', String(ollamaChild.pid)], { windowsHide: true, stdio: 'ignore', timeout: 5000 }); } catch { /* gone */ } } },
+  },
+  {
+    id: 'llamacpp', name: 'llama.cpp', installed: () => !!llamaInstall(),
+    health: async () => {
+      if (llamaMgr.owned) { const ok = llamaMgr.state === 'running' && await fetch(llamaMgr.url + '/health', { signal: AbortSignal.timeout(1500) }).then((r) => r.ok, () => false); llamacppOnline = ok; return { ok, port: llamaMgr.port, model: llamaMgr.alias, detail: llamaMgr.offload ? `${llamaMgr.offload.gpu}/${llamaMgr.offload.total} layers on GPU` : undefined }; }
+      const ok = await llamaExternalHealthy(); llamacppOnline = ok; return { ok, detail: ok ? 'started outside S.A.M.M.I. (reused, never stopped by it)' : undefined };
+    },
+    start: () => startLlama(), stop: () => llamaMgr.stop(), owned: () => llamaMgr.owned, pid: () => llamaMgr.pid,
+    startMs: () => llamaMgr.startMs || undefined, lastError: () => llamaMgr.lastError, releaseWhenUnneeded: true, restartOnCrash: true,
+  },
+  {
+    id: 'stt', name: 'Local speech recognition', installed: () => stt.installed(),
+    health: async () => ({ ok: stt.ready, degraded: stt.running && !stt.ready, detail: stt.running && !stt.ready ? 'loading the model' : stt.error || undefined }),
+    start: async () => { stt.start(); const t0 = Date.now(); while (Date.now() - t0 < 90_000 && stt.running && !stt.ready) await new Promise((r) => setTimeout(r, 500)); return stt.ready ? { ok: true } : { ok: false, error: stt.error || 'the speech worker did not become ready' }; },
+    stop: () => stt.stop(), owned: () => stt.running, pid: () => stt.pid, lastError: () => stt.error, releaseWhenUnneeded: true, restartOnCrash: true,
+  },
+  { id: 'tts', name: 'Offline voice (Kokoro)', installed: () => tts.kokoroStatus() !== 'missing', health: async () => ({ ok: tts.kokoroStatus() === 'ready', detail: tts.kokoroStatus() }), owned: () => tts.kokoroStatus() === 'ready' },
+  {
+    id: 'image', name: 'Local image engine', installed: () => mediaStatus.installed,
+    health: async () => { mediaStatus = await localStatus().catch(() => mediaStatus); const ok = mediaStatus.comfyui || mediaStatus.a1111; return { ok, detail: ok ? (mediaStatus.comfyui ? 'ComfyUI' : 'Forge') : 'starts when you ask for an image' }; },
+    stop: async () => imageEngine.stop(), owned: () => imageEngine.startedByUs, pid: () => imageEngine.pid,
+  },
+  { id: 'companion', name: 'Phone companion API', installed: () => true, health: async () => ({ ok: remote.running, detail: remote.running ? (remote.encrypted ? 'encrypted' : 'plain HTTP') : undefined }), owned: () => remote.running },
+];
+const orchestrator = new ServiceOrchestrator(svcAdapters, svcPlan);
+orchestrator.log = (m) => log.info('services: ' + m);
+orchestrator.note = (m) => agent.logEntry({ kind: 'system', text: m });
+orchestrator.onChange = () => { try { emit({ type: 'services', payload: null }); } catch { /* window not ready */ } };
+llamaMgr.onCrash = () => { llamacppOnline = false; orchestrator.check().catch(() => {}); };
+
+/** Working-set RAM (MB) per pid, plus Ollama / llama-server processes S.A.M.M.I. didn't start (one PowerShell call). */
+function processRam(pids: number[]): Promise<{ byPid: Record<number, number>; byName: Record<string, number>; pidsByName: Record<string, number[]> }> {
+  const ids = pids.filter(Boolean).join(',');
+  const ps = `$o=@{};${ids ? `Get-Process -Id ${ids} -EA SilentlyContinue|%{"P $($_.Id) $($_.WorkingSet64)"};` : ''}Get-Process -Name ollama,llama-server -EA SilentlyContinue|%{$n=$_.Name; if($n -eq 'llama-server' -and $_.Path -match 'Ollama'){$n='ollama'}; "N $n $($_.WorkingSet64) $($_.Id)"}`; // Ollama's bundled runner is also called llama-server.exe: count it as Ollama
+  return new Promise((resolve) => {
+    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { windowsHide: true, timeout: 8000 }, (_e, out) => {
+      const byPid: Record<number, number> = {}; const byName: Record<string, number> = {}; const pidsByName: Record<string, number[]> = {};
+      for (const l of String(out ?? '').split(/\r?\n/)) {
+        const m = /^(P|N) (\S+) (\d+)/.exec(l.trim()); if (!m) continue;
+        const mb = Math.round(+m[3] / 1048576);
+        if (m[1] === 'P') byPid[+m[2]] = mb; else { byName[m[2]] = (byName[m[2]] ?? 0) + mb; const id = Number(l.trim().split(' ')[3]); if (id) (pidsByName[m[2]] ??= []).push(id); }
+      }
+      resolve({ byPid, byName, pidsByName });
+    });
+  });
+}
+
+async function servicesView(): Promise<ServicesView> {
+  const snap = orchestrator.snapshot();
+  const [mem, loaded, vram, served, gpu] = await Promise.all([processRam(snap.map((r) => r.pid ?? 0)), ollama.loaded(), queryVram(), llamacppOnline ? llamaServedModel() : Promise.resolve(null), gpuProcessMemory()]);
+  const gpuOf = (pids: number[]) => pids.reduce((a, p) => a + (gpu[p]?.dedicatedMiB ?? 0), 0) || undefined;
+  const s = loadSettings();
+  for (const r of snap) {
+    if (r.id === 'ollama' && mem.byName.ollama) r.ramMB = mem.byName.ollama; // server + its model runners, whoever started it
+    else if (r.pid && mem.byPid[r.pid]) r.ramMB = mem.byPid[r.pid];
+    else if (r.id === 'llamacpp' && r.owner !== 'sammi' && mem.byName['llama-server']) r.ramMB = mem.byName['llama-server'];
+    // VRAM per process from the Windows GPU counters (Ollama's runner is a child process, so its models are counted from /api/ps)
+    if (r.id === 'ollama') r.vramMB = loaded.reduce((a, m) => a + m.vramMB, 0) || undefined;
+    else if (r.id === 'llamacpp') r.vramMB = gpuOf(llamaMgr.owned && llamaMgr.pid ? [llamaMgr.pid] : mem.pidsByName['llama-server'] ?? []);
+    else if (r.pid) r.vramMB = gpuOf([r.pid]);
+  }
+  const own = ownOllamaModels();
+  const models: ServicesView['models'] = loaded.map((m) => ({ service: 'Ollama', model: m.name, ramMB: m.sizeMB - m.vramMB, vramMB: m.vramMB, owner: own.some((o) => m.name === o || m.name === o + ':latest') ? 'S.A.M.M.I.' : 'another program' }));
+  if (served) models.push({ service: 'llama.cpp', model: served.alias || path.basename(served.path), digest: served.digest ? served.digest.slice(0, 12) : undefined, owner: llamaMgr.owned ? 'S.A.M.M.I.' : 'started outside S.A.M.M.I.' });
+  const duplicates: string[] = [];
+  if (served?.digest) for (const m of loaded) { const g = resolveGguf(m.name); if (g?.digest === served.digest) duplicates.push(`${m.name} is loaded in both Ollama and llama.cpp`); }
+  const providers = (['gemini', 'openai', 'anthropic'] as const).map((p) => { const h = providerHealth.get(p); if (!getKey(p === 'gemini' ? 'GEMINI_API_KEY' : p === 'openai' ? 'OPENAI_API_KEY' : 'ANTHROPIC_API_KEY')) h.status = 'no-key' as any; return { provider: p, status: h.status, lastError: h.lastError, lastOk: h.lastOk, models: h.models, latencyMs: h.latencyMs }; });
+  void s;
+  return { services: snap, models, duplicates, providers, vram, hold: { reason: unloadHold.reason, since: unloadHold.since } };
+}
+
+async function refreshModels(forceCloud = false) {
   ollamaOnline = await ollama.available();
   internet = loadSettings().networkMode === 'offline' ? false : await checkInternet();
   localStatus().then((m) => { mediaStatus = m; }).catch(() => {});
   llamacppOnline = await llamacpp.available();
   // Offline mode (internet === false) contacts no cloud service, not even to list models with a saved key.
-  const cloud = (f: () => Promise<string[]>) => (internet ? f() : Promise.resolve([] as string[]));
-  const [o, g, oa, an, lc] = await Promise.all([ollama.listModels(), cloud(() => gemini.listModels()), cloud(() => openai.listModels()), cloud(() => anthropic.listModels()), llamacppOnline ? llamacpp.listModels() : Promise.resolve([] as string[])]);
-  modelCache.ollama = o; modelCache.gemini = g; modelCache.openai = oa; modelCache.anthropic = an; modelCache.llamacpp = lc;
+  // v4.7: cloud model lists are free but chatty — refresh them every 10 minutes (or when asked), not every 30 s.
+  const cloudDue = internet && (forceCloud || Date.now() - cloudListedAt > 10 * 60_000);
+  const [o, lc] = await Promise.all([ollama.listModels(), llamacppOnline ? llamacpp.listModels() : Promise.resolve([] as string[])]);
+  modelCache.ollama = o; modelCache.llamacpp = lc;
+  if (!internet) { modelCache.gemini = []; modelCache.openai = []; modelCache.anthropic = []; }
+  else if (cloudDue) {
+    cloudListedAt = Date.now();
+    const [gi, oa, an] = await Promise.all([listGeminiModels(), openai.listModels(), anthropic.listModels()]);
+    modelCache.gemini = gi.filter((m) => m.methods.includes('generateContent') && /gemini/.test(m.name) && !/embedding|tts|image|aqa/.test(m.name)).map((m) => m.name);
+    modelCache.openai = oa; modelCache.anthropic = an;
+    for (const [p, n] of [['gemini', gi.length], ['openai', oa.length], ['anthropic', an.length]] as [string, number][]) {
+      const key = getKey(p === 'gemini' ? 'GEMINI_API_KEY' : p === 'openai' ? 'OPENAI_API_KEY' : 'ANTHROPIC_API_KEY');
+      if (!key) providerHealth.setStatus(p, 'no-key'); else { providerHealth.setModels(p, n); if (n && providerHealth.get(p).status !== 'quota') providerHealth.setStatus(p, 'ok', `${n} models listed`); }
+    }
+    if (gi.length) await applyGeminiRegistry(gi);
+  }
   // llama-server serves one model; use whatever it reports.
   if (lc.length && !lc.includes(loadSettings().models.llamacpp)) updateSettings({ models: { ...loadSettings().models, llamacpp: lc[0] } });
   // Auto-detect: if the configured Ollama model isn't installed, pick the best installed chat model.
@@ -315,13 +537,64 @@ async function refreshModels() {
   const cur = loadSettings();
   const pol = ollamaPolicy(cur.thermalMode, cur);
   const usesLocal = resolveProvider(cur.networkMode, cur.provider, availability(), 'system').provider === 'ollama';
-  if (ollamaOnline && usesLocal && pol.warmOnStart && warmedModel !== cur.models.ollama && o.length) {
+  if (!canAutoWarm(unloadHold) && usesLocal && warmedModel !== cur.models.ollama && ollamaOnline) log.info(`not preloading ${cur.models.ollama}: ${unloadHold.reason} hold since ${new Date(unloadHold.since).toLocaleTimeString()}`);
+  checkDuplicateModels().catch(() => {});
+  if (ollamaOnline && usesLocal && canAutoWarm(unloadHold) && pol.warmOnStart && warmedModel !== cur.models.ollama && o.length) {
     warmedModel = cur.models.ollama;
     agent.logEntry({ kind: 'system', text: `Loading local model ${warmedModel} (keeps ${pol.keepAlive} after last use, ${cur.thermalMode} mode)…` });
     ollama.warm(warmedModel).then((w) => { log.info(`warmed ${warmedModel} in ${w.ms}ms`); agent.logEntry({ kind: 'system', text: w.ok ? `Local model ${warmedModel} ready (${(w.ms / 1000).toFixed(1)}s)` : `Could not load ${warmedModel}` }); }).catch(() => { warmedModel = ''; });
   }
   const embedModel = loadSettings().embedModel;
   setEmbedder(o.some((m) => m.startsWith(embedModel)) ? (texts) => ollama.embed(texts, embedModel) : undefined);
+}
+
+/** v4.7: keep Gemini on a model the key can actually use (retired models → newest of the same family), and say so. */
+async function applyGeminiRegistry(gi: { name: string; methods: string[] }[]) {
+  const cur = loadSettings();
+  // a listed model can still be retired for generation: check the configured ones once with the free countTokens call
+  for (const m of [...new Set([cur.models.gemini, cur.visionModels.gemini])]) {
+    if (!m || geminiProbed.has(m) || geminiUnavailable.has(m)) continue;
+    geminiProbed.add(m);
+    const p = await probeGeminiModel(m);
+    if (p.status === 404) { geminiUnavailable.add(m); if (p.suggested) geminiSuggested = p.suggested; log.info(`gemini registry: ${m} answers 404 (retired)${p.suggested ? `; Google suggests ${p.suggested}` : ''}`); }
+  }
+  const chat = pickGeminiModel(cur.models.gemini, gi, geminiUnavailable, geminiSuggested);
+  const vis = pickGeminiModel(cur.visionModels.gemini, gi, geminiUnavailable, geminiSuggested);
+  if (chat.changed || vis.changed) {
+    updateSettings({ models: { ...cur.models, gemini: chat.model }, visionModels: { ...cur.visionModels, gemini: vis.model } });
+    const text = `Gemini model ${chat.changed ? `"${cur.models.gemini}" → "${chat.model}"` : `vision "${cur.visionModels.gemini}" → "${vis.model}"`} (${chat.changed ? chat.reason : vis.reason}). Change it in Settings → AI & Network.`;
+    log.info('gemini registry: ' + text);
+    agent.logEntry({ kind: 'system', text: 'ℹ ' + text });
+  }
+}
+
+/** A provider call failed for a known reason: remember it; a retired Gemini model is replaced from the live list. */
+function onProviderError(provider: ProviderId, c: ClassifiedError, model: string) {
+  log.warn(`provider ${provider} (${model}): ${c.kind}${c.status ? ' ' + c.status : ''}`);
+  if (provider === 'gemini' && c.kind === 'model-unavailable' && model) {
+    geminiUnavailable.add(model);
+    if (c.suggestedModel) geminiSuggested = c.suggestedModel;
+    listGeminiModels().then((gi) => (gi.length ? applyGeminiRegistry(gi) : undefined)).catch(() => {});
+  }
+}
+
+/** Same weights in Ollama and llama.cpp? Unload S.A.M.M.I.'s Ollama copy when llama.cpp is in use, otherwise point it out once. */
+async function checkDuplicateModels() {
+  const s = loadSettings();
+  if (!llamacppOnline || !ollamaOnline) return;
+  const served = await llamaServedModel();
+  if (!served?.digest) return;
+  const mine = resolveGguf(s.models.ollama);
+  if (!mine || mine.digest !== served.digest) return;
+  const inOllama = (await ollama.loaded()).some((m) => m.name === s.models.ollama || m.name === s.models.ollama + ':latest');
+  if (!inOllama) return;
+  if (s.provider === 'llamacpp' && s.llamacpp.exclusive) {
+    if (await ollama.unload(s.models.ollama)) { warmedModel = ''; agent.logEntry({ kind: 'system', text: `Unloaded ${s.models.ollama} from Ollama — llama.cpp already serves the same model.` }); }
+  } else if (duplicateNoted !== served.digest) {
+    duplicateNoted = served.digest;
+    const own = llamaMgr.owned ? 'S.A.M.M.I.\'s llama.cpp server' : 'a llama.cpp server you started yourself';
+    agent.logEntry({ kind: 'system', text: `ℹ ${s.models.ollama} is loaded twice: in Ollama and in ${own}. ${llamaMgr.owned ? 'I stop mine when llama.cpp is not the chosen provider.' : 'Close that server (Ctrl+C in its window) to free about ' + (mine.sizeBytes / 1073741824).toFixed(1) + ' GB, or choose llama.cpp as the provider.'}` });
+  }
 }
 
 function publicSettings(): PublicSettings {
@@ -333,6 +606,8 @@ function publicSettings(): PublicSettings {
     keyHints: { gemini: maskKey(getKey('GEMINI_API_KEY')), openai: maskKey(getKey('OPENAI_API_KEY')), anthropic: maskKey(getKey('ANTHROPIC_API_KEY')) },
     keyChecks: { ...keyChecks }, keysEncrypted: keysEncrypted(),
     llamacppOnline, llamacppUrl: s.llamacppUrl,
+    llamacpp: (() => { const i = llamaInstall(); return { manage: s.llamacpp.manage, gpuLayers: s.llamacpp.gpuLayers, exclusive: s.llamacpp.exclusive, port: s.llamacpp.port, ctx: s.llamacpp.ctx, model: s.llamacpp.model, installed: !!i, cuda: !!i?.cuda }; })(),
+    sttMinConfidence: s.sttMinConfidence,
     sttProvider: s.sttProvider, ttsProvider: s.ttsProvider, ttsVoice: s.ttsVoice, voice: s.voice,
     ttsStatus: { kokoro: tts.kokoroStatus(), openai: !!getKey('OPENAI_API_KEY'), elevenlabs: !!getKey('ELEVENLABS_API_KEY'), order: tts.order('en') }, wakeWord: s.wakeWord, pushToTalk: s.pushToTalk,
     screenVision: s.screenVision, cameraVision: s.cameraVision, language: s.language, hotkey: s.hotkey, ollamaOnline, sttOnline: stt.ready, sttError: stt.error, ttsEngine: tts.lastEngine, ttsError: tts.lastError,
@@ -460,7 +735,7 @@ async function studioEnv(signal: AbortSignal): Promise<MediaEnv> {
   return {
     mode: s.networkMode, internet: s.networkMode === 'offline' ? false : await checkInternet(), signal, lang: s.language === 'bn' ? 'bn' : 'en',
     note: (t) => emit({ type: 'studio', payload: { status: t } }),
-    freeGpu: async () => { const n = await ollama.unloadAll().catch(() => [] as string[]); if (n.length) { warmedModel = ''; emit({ type: 'studio', payload: { status: `Freed GPU memory (unloaded ${n.join(', ')}).` } }); } },
+    freeGpu: async () => { const n = await unloadOwnOllama().catch(() => [] as string[]); if (n.length) { warmedModel = ''; emit({ type: 'studio', payload: { status: `Freed GPU memory (unloaded ${n.join(', ')}).` } }); } },
   };
 }
 
@@ -590,8 +865,8 @@ async function onRamAlert({ telemetry: t, level, synthetic = false }: { telemetr
   let auto = '';
   let unloaded: string[] = [];
   if (rep && level === 'severe' && s.watchdog.ramAutoOptimize && agent.state === 'idle' && rep.models.length) {
-    unloaded = await ollama.unloadAll().catch(() => [] as string[]);
-    if (unloaded.length) { warmedModel = ''; auto = ` I unloaded my own model (${unloaded.join(', ')}) to give you room. It reloads when you next ask me something.`; }
+    unloaded = await unloadOwnOllama().catch(() => [] as string[]);
+    if (unloaded.length) { if (!unloadHold.reason) unloadHold = startHold('ram'); auto = ` I unloaded my own model (${unloaded.join(', ')}) to give you room. It isn't preloaded again until RAM drops below ${s.watchdog.ramPercent - 5}%; asking me something still loads it.`; }
   }
   const head = synthetic ? `TEST reading ${t.ram.percent}% (synthetic, real RAM ${rep?.ram.percent ?? '?'}%) · ` : '';
   const body = head + (rep ? toastText(rep, who) + (auto ? ' Unloaded my local model.' : '') : `RAM usage is ${t.ram.percent}% (${t.ram.usedGB}/${t.ram.totalGB} GB). Ask me "what is eating my RAM?"`);
@@ -611,6 +886,302 @@ async function onRamAlert({ telemetry: t, level, synthetic = false }: { telemetr
  * toast, Ollama unload, Memory panel buttons and Resource Monitor are all real. Physical RAM is never filled.
  * Only the Resource Monitor window this test opens itself is closed again. Result: logs\watchdog-verify.json.
  */
+/**
+ * v4.7 live service check (capture mode, isolated SAMMI_DATA). Starts S.A.M.M.I.'s OWN llama-server on port 8090
+ * (a server already on 8080 is left alone), checks its security, kills only that child to test crash recovery, runs the
+ * heat hold through the real thermalGuard with synthetic temperatures, switches provider, and shuts down.
+ * Writes logs/services-verify.json.
+ */
+async function verifyServicesLive(): Promise<Record<string, unknown>> {
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const out: Record<string, any> = { at: new Date().toISOString(), version: VERSION, data: paths.data, method: 'Real app (Electron capture mode), isolated SAMMI_DATA, real llama-server/Ollama/GPU. GPU temperatures in the hold test are synthetic readings fed to the real guard.' };
+  const step = (k: string, v: any) => { out[k] = v; log.info(`services verify ${k}: ${JSON.stringify(v).slice(0, 400)}`); };
+  const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  const ps = (cmd: string) => new Promise<string>((res) => execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', cmd], { windowsHide: true, timeout: 15000 }, (_e, o) => res(String(o ?? '').trim())));
+  const listeners = (port: number) => ps(`(Get-NetTCPConnection -State Listen -LocalPort ${port} -EA SilentlyContinue | % { $_.LocalAddress }) -join ','`);
+  const external = await ps(`(Get-Process llama-server,ollama -EA SilentlyContinue | % { "$($_.ProcessName):$($_.Id)" }) -join ','`);
+  const allExt = external.split(',').filter(Boolean).map((x) => +x.split(':')[1]);
+  // the processes that must survive: the external servers listening on their ports (short-lived helpers come and go on their own)
+  const extPids = (await ps(`(Get-NetTCPConnection -State Listen -LocalPort 8080,11434 -EA SilentlyContinue | % { $_.OwningProcess } | Sort-Object -Unique) -join ','`)).split(',').filter(Boolean).map(Number);
+  const gpu0 = await gpuProcessMemory();
+  out.externalGpuBefore = Object.fromEntries([...extPids, ...allExt].map((p) => [p, gpu0[p] ?? null]));
+  const model = loadSettings().models.ollama;
+  step('baseline', { vram: await queryVram(), externalProcesses: external, mustSurvive: extPids, ollamaLoaded: (await ollama.loaded()).map((m) => m.name), listen8080: await listeners(8080) });
+
+  // ---- 1. owned start with exclusive model handling
+  updateSettings({ networkMode: 'online', sttProvider: 'openai', provider: 'llamacpp', llamacppUrl: 'http://127.0.0.1:8090', llamacpp: { ...loadSettings().llamacpp, port: 8090, manage: true, exclusive: true, gpuLayers: 'auto' }, remote: { ...loadSettings().remote, enabled: false } });
+  const w = await ollama.warm(model);
+  const beforeStart = { warmedInOllama: w.ok, loaded: (await ollama.loaded()).map((m) => m.name), vram: await queryVram() };
+  const t0 = Date.now();
+  const snap = await orchestrator.reconcile('verify startup');
+  const llamaRow = snap.find((r) => r.id === 'llamacpp')!;
+  step('start', { ms: Date.now() - t0, beforeStart, state: llamaRow.state, owner: llamaRow.owner, pid: llamaMgr.pid, port: llamaMgr.port, alias: llamaMgr.alias, offload: llamaMgr.offload, gpuLayers: llamaMgr.gpuLayersUsed, marginMiB: llamaMgr.marginUsed, startMs: llamaMgr.startMs, vramBefore: llamaMgr.vramBefore, vramAfter: llamaMgr.vramAfter, ollamaLoadedAfter: (await ollama.loaded()).map((m) => m.name), ollamaRow: snap.find((r) => r.id === 'ollama'), bench: await llamaMgr.bench() });
+  out.pass_start = llamaRow.state === 'healthy' && llamaRow.owner === 'sammi' && llamaMgr.port === 8090;
+  out.pass_exclusive = beforeStart.loaded.some((n) => n.startsWith(model)) && !(await ollama.loaded()).some((m) => m.name.startsWith(model));
+
+  // ---- 2. security
+  const u = llamaMgr.url; const auth = llamaMgr.authHeader();
+  const key = (auth.Authorization ?? '').replace(/^Bearer /, '');
+  const st = async (path_: string, init: RequestInit = {}) => { try { const r = await fetch(u + path_, { ...init, signal: AbortSignal.timeout(5000) }); return { status: r.status, acao: r.headers.get('access-control-allow-origin') }; } catch (e: any) { return { status: 0, error: e?.message }; } };
+  const cmdline = await ps(`(Get-CimInstance Win32_Process -Filter "ProcessId=${llamaMgr.pid}").CommandLine`);
+  const sec = {
+    healthNoKey: await st('/health'), modelsNoKey: await st('/v1/models'), modelsWrongKey: await st('/v1/models', { headers: { Authorization: 'Bearer wrong' } }), modelsWithKey: await st('/v1/models', { headers: auth }),
+    corsPreflightForeign: await st('/v1/chat/completions', { method: 'OPTIONS', headers: { Origin: 'http://evil.example', 'Access-Control-Request-Method': 'POST', 'Access-Control-Request-Headers': 'authorization,content-type' } }),
+    corsGetForeign: await st('/v1/models', { headers: { ...auth, Origin: 'http://evil.example' } }),
+    webui: await st('/'),
+    listenAddresses: await listeners(8090),
+    keyLength: key.length, keyInCommandLine: !!key && cmdline.includes(key), apiKeyFlagInCommandLine: /--api-key/.test(cmdline), hostArg: /--host 127\.0\.0\.1/.test(cmdline),
+    keyInLog: (() => { try { return !!key && fs.readFileSync(path.join(paths.logs, 'llama-server.log'), 'utf8').includes(key); } catch { return false; } })(),
+    keyInAppLog: (() => { try { return !!key && fs.readdirSync(paths.logs).some((f) => f.endsWith('.log') && fs.readFileSync(path.join(paths.logs, f), 'utf8').includes(key)); } catch { return false; } })(),
+  };
+  step('security', sec);
+  out.pass_security = sec.modelsNoKey.status === 401 && sec.modelsWrongKey.status === 401 && sec.modelsWithKey.status === 200 && sec.corsGetForeign.acao !== '*' && sec.corsGetForeign.acao !== 'http://evil.example' && (sec.corsPreflightForeign as any).acao !== 'http://evil.example' && (sec.corsPreflightForeign as any).acao !== '*'
+    && sec.listenAddresses === '127.0.0.1' && !sec.keyInCommandLine && !sec.apiKeyFlagInCommandLine && !sec.keyInLog && !sec.keyInAppLog;
+
+  // ---- 3. chat + tool call through the app's own llama.cpp provider path
+  try {
+    const t1 = Date.now();
+    const r = await fetch(u + '/v1/chat/completions', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(120000),
+      body: JSON.stringify({ model: llamaMgr.alias, temperature: 0, max_tokens: 120, messages: [{ role: 'user', content: 'What is the weather in Dhaka right now? Use the tool.' }], tools: [{ type: 'function', function: { name: 'get_weather', description: 'Current weather for a city', parameters: { type: 'object', properties: { city: { type: 'string' } }, required: ['city'] } } }] }) });
+    const j: any = await r.json();
+    const tc = j.choices?.[0]?.message?.tool_calls?.[0];
+    const models = await llamacpp.listModels();
+    step('chat', { status: r.status, ms: Date.now() - t1, toolCall: tc ? { name: tc.function?.name, args: tc.function?.arguments } : null, providerListModels: models });
+    out.pass_chat = r.status === 200 && tc?.function?.name === 'get_weather' && /dhaka/i.test(tc.function.arguments ?? '') && models.length > 0;
+  } catch (e: any) { step('chat', { error: e?.message }); out.pass_chat = false; }
+
+  // ---- 4. crash recovery (kill only our own child)
+  const ownPid = llamaMgr.pid!;
+  if (ownPid && !extPids.includes(ownPid)) {
+    const t2 = Date.now();
+    try { execFileSync('taskkill', ['/PID', String(ownPid), '/T', '/F'], { windowsHide: true, stdio: 'ignore', timeout: 5000 }); } catch { /* ignore */ }
+    let row = orchestrator.get('llamacpp')!;
+    for (let i = 0; i < 120; i++) { await sleep(1000); row = orchestrator.get('llamacpp')!; if (row.restarts > 0 && row.state === 'healthy' && llamaMgr.pid && llamaMgr.pid !== ownPid) break; }
+    step('crash', { killedPid: ownPid, newPid: llamaMgr.pid, restarts: row.restarts, state: row.state, recoveredMs: Date.now() - t2, externalStillAlive: extPids.map((p) => [p, alive(p)]), otherExternalAtBaseline: allExt.filter((p) => !extPids.includes(p)).map((p) => [p, alive(p)]) });
+    out.pass_crash = row.state === 'healthy' && row.restarts === 1 && llamaMgr.pid !== ownPid && extPids.every(alive);
+  }
+
+  // ---- 5. heat hold through the real guard (synthetic GPU temperatures), llama.cpp moves to the CPU and back
+  lastUnload = 0;
+  const lim = ollamaPolicy(loadSettings().thermalMode, loadSettings()).unloadAtC;
+  await thermalGuard(lim + 10, 50);
+  await sleep(500);
+  const hot = { hold: { ...unloadHold }, gpuLayers: llamaMgr.gpuLayersUsed, offload: llamaMgr.offload, ownVramMiB: llamaMgr.vramOwnMiB, healthy: llamaMgr.state === 'running' };
+  await thermalGuard(lim - 3, 50); // below the limit but above the resume point: still held
+  const stillHeld = unloadHold.reason === 'thermal';
+  unloadHold = { ...unloadHold, since: unloadHold.since - 200_000 };
+  await thermalGuard(lim - 12, 50); // cool reading starts the stable timer
+  unloadHold = { ...unloadHold, coolSince: unloadHold.coolSince - 61_000 };
+  await thermalGuard(lim - 12, 50); // stable for a minute → release → restart on the GPU
+  for (let i = 0; i < 60 && llamaMgr.gpuLayersUsed === '0'; i++) await sleep(1000);
+  for (let i = 0; i < 120 && llamaMgr.state !== 'running'; i++) await sleep(1000);
+  step('thermalLlama', { limitC: lim, hot, stillHeldBetween: stillHeld, released: !unloadHold.reason, gpuLayersAfter: llamaMgr.gpuLayersUsed, offloadAfter: llamaMgr.offload, ownVramAfterMiB: llamaMgr.vramOwnMiB });
+  out.pass_thermal_llama = hot.hold.reason === 'thermal' && hot.gpuLayers === '0' && (hot.offload?.gpu ?? 0) === 0 && stillHeld && !unloadHold.reason && llamaMgr.gpuLayersUsed !== '0' && (llamaMgr.offload?.gpu ?? 0) > 0;
+
+  // ---- 6. provider switch releases the owned llama.cpp server and its VRAM
+  const vramWithLlama = await queryVram();
+  const t3 = Date.now();
+  updateSettings({ provider: 'ollama' });
+  const snap2 = await orchestrator.reconcile('verify provider switch');
+  await sleep(1500);
+  const vramAfterSwitch = await queryVram();
+  step('switch', { ms: Date.now() - t3, llamaState: snap2.find((r) => r.id === 'llamacpp')!.state, owned: llamaMgr.owned, listen8090: await listeners(8090), vramWithLlama, vramAfterSwitch, ollamaRow: snap2.find((r) => r.id === 'ollama') });
+  out.pass_switch = !llamaMgr.owned && (await listeners(8090)) === '' && !!vramWithLlama && !!vramAfterSwitch && vramAfterSwitch.usedMiB < vramWithLlama.usedMiB;
+
+  // ---- 7. the reload oscillation fix: Ollama model unloaded for heat is NOT warmed again by the 30 s refresh
+  const hasModel = async () => (await ollama.loaded()).some((m) => m.name.startsWith(model));
+  const waitFor = async (want: boolean, ms: number) => { for (let i = 0; i < ms / 500; i++) { if ((await hasModel()) === want) return true; await sleep(500); } return (await hasModel()) === want; };
+  warmedModel = '';
+  await refreshModels(true);
+  const warmed = await waitFor(true, 60_000); // the warm-up runs in the background
+  lastUnload = 0;
+  await thermalGuard(lim + 10, 50);
+  const afterUnload = (await ollama.loaded()).map((m) => m.name);
+  const reloads: string[][] = [];
+  for (let i = 0; i < 3; i++) { await refreshModels(); await sleep(5000); reloads.push((await ollama.loaded()).map((m) => m.name)); }
+  unloadHold = { ...unloadHold, since: unloadHold.since - 200_000 };
+  await thermalGuard(lim - 12, 50);
+  unloadHold = { ...unloadHold, coolSince: unloadHold.coolSince - 61_000 };
+  await thermalGuard(lim - 12, 50);
+  await refreshModels();
+  await waitFor(true, 60_000);
+  const afterRelease = (await ollama.loaded()).map((m) => m.name);
+  step('thermalOllama', { warmedFirst: warmed, afterUnload, refreshesDuringHold: reloads, released: !unloadHold.reason, afterRelease });
+  out.pass_no_oscillation = warmed && !afterUnload.some((n) => n.startsWith(model)) && reloads.every((l) => !l.some((n) => n.startsWith(model))) && afterRelease.some((n) => n.startsWith(model));
+  await ollama.unload(model).catch(() => {}); warmedModel = '';
+  await waitFor(false, 20_000);
+
+  // ---- 8. repeated start/stop (leaks, timings)
+  const cycles: any[] = [];
+  updateSettings({ provider: 'llamacpp' });
+  const vram0 = await queryVram();
+  for (let i = 0; i < 3; i++) {
+    const a = Date.now(); const r = await startLlama(); const startMs = Date.now() - a;
+    const pid = llamaMgr.pid!; const ownMiB = llamaMgr.vramOwnMiB; const offload = llamaMgr.offload;
+    const b = Date.now(); await llamaMgr.stop(); const stopMs = Date.now() - b;
+    await sleep(1500);
+    const g = await gpuProcessMemory();
+    cycles.push({ ok: r.ok, error: r.error, pid, startMs, stopMs, ownVramMiB: ownMiB, offload, processGone: !alive(pid), gpuCounterAfterStop: g[pid] ?? null, vramTotalAfterStop: (await queryVram())?.usedMiB, port8090: await listeners(8090) });
+  }
+  step('cycles', { vramBaseline: vram0?.usedMiB, cycles });
+  // leak check per process: each stopped server is gone and holds no GPU memory; every start reports the same VRAM
+  const sizes = cycles.map((c) => c.ownVramMiB ?? 0);
+  out.pass_cycles = cycles.every((c) => c.ok && c.port8090 === '' && c.processGone && !c.gpuCounterAfterStop) && Math.max(...sizes) - Math.min(...sizes) < 150;
+
+  // ---- 8b. Settings → Services in the real window, and the settings path (manage off → our server is released)
+  await orchestrator.reconcile('verify ui');
+  const js = (c: string) => win!.webContents.executeJavaScript(c);
+  const view = await servicesView();
+  await js(`(document.querySelector('#btn-settings') || document.querySelector('[data-open-settings]'))?.click(); document.querySelector('#settings-tabs .tab[data-tab="services"]').click();`);
+  await sleep(6000);
+  let shotFile = '';
+  try { const img = await win!.webContents.capturePage(); shotFile = path.join(paths.logs, 'services-tab.png'); fs.writeFileSync(shotFile, img.toPNG()); } catch (e: any) { shotFile = 'capture failed: ' + e?.message; }
+  const rowsText: string = await js(`document.querySelector('#svc-rows')?.innerText ?? ''`);
+  const manageBefore: boolean = await js(`document.querySelector('#tg-llama-manage').classList.contains('on')`);
+  await js(`window.sammi.updateSettings({ llamacpp: { manage: false } })`);
+  for (let i = 0; i < 40 && llamaMgr.owned; i++) await sleep(500);
+  const releasedByToggle = !llamaMgr.owned && loadSettings().llamacpp.port === 8090; // other llama.cpp fields kept (partial patch merged)
+  await js(`window.sammi.updateSettings({ llamacpp: { manage: true } })`);
+  for (let i = 0; i < 120 && !(llamaMgr.owned && llamaMgr.state === 'running'); i++) await sleep(500);
+  step('ui', { rowsText: rowsText.slice(0, 1500), manageBefore, releasedByToggle, restartedByToggle: llamaMgr.owned && llamaMgr.state === 'running', screenshot: shotFile,
+    view: { services: view.services.map((r) => ({ id: r.id, state: r.state, owner: r.owner, ramMB: r.ramMB, vramMB: r.vramMB, required: r.required })), models: view.models, duplicates: view.duplicates, providers: view.providers, vram: view.vram, hold: view.hold } });
+  const lr = view.services.find((r) => r.id === 'llamacpp');
+  out.pass_ui = /llama\.cpp/.test(rowsText) && manageBefore && releasedByToggle && llamaMgr.owned && !!lr?.vramMB && lr.vramMB > 500 && !!lr.ramMB;
+
+  // ---- 9. shutdown: owned services only
+  await orchestrator.reconcile('verify before shutdown');
+  const ownedBefore = orchestrator.snapshot().filter((r) => r.owner === 'sammi').map((r) => r.id);
+  const t4 = Date.now();
+  const stopped = await orchestrator.stopOwned();
+  await sleep(1000);
+  step('shutdown', { ms: Date.now() - t4, ownedBefore, stopped, listen8090: await listeners(8090), externalStillAlive: extPids.map((p) => [p, alive(p)]), listen8080: await listeners(8080) });
+  out.pass_shutdown = (await listeners(8090)) === '' && extPids.every(alive);
+  const gpu1 = await gpuProcessMemory();
+  out.externalGpuAfter = Object.fromEntries([...extPids, ...allExt].map((p) => [p, gpu1[p] ?? null]));
+  out.passed = Object.keys(out).filter((k) => k.startsWith('pass_') && out[k] === true).length;
+  out.total = Object.keys(out).filter((k) => k.startsWith('pass_')).length;
+  fs.writeFileSync(path.join(paths.logs, 'services-verify.json'), JSON.stringify(out, null, 2));
+  return out;
+}
+
+/**
+ * v4.7 live provider check (capture mode, isolated SAMMI_DATA with a copy of the encrypted keys). Free model lists;
+ * the retired Gemini model through the real agent (404, then the registry picks a live model, then one tiny answer);
+ * OpenAI through the real agent (expected: no credits → one request, friendly message, no retries). No image or paid
+ * Anthropic request. Writes logs/providers-verify.json. Key values are never logged.
+ */
+async function verifyProvidersLive(): Promise<Record<string, unknown>> {
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const out: Record<string, any> = { at: new Date().toISOString(), version: VERSION, method: 'Real app (capture mode), isolated SAMMI_DATA, real provider APIs with the user\'s stored keys (values never read into the report).' };
+  const step = (k: string, v: any) => { out[k] = v; log.info(`providers verify ${k}: ${JSON.stringify(v).slice(0, 500)}`); };
+  const hosts: Record<string, number> = {};
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: any, init?: any) => { try { const u = new URL(typeof input === 'string' ? input : input.url); if (!/^(127\.|localhost)/.test(u.hostname)) { const k = u.hostname + u.pathname.replace(/\/models\/[^/:]+/, '/models/*').replace(/key=[^&]+/, ''); hosts[k] = (hosts[k] ?? 0) + 1; } } catch { /* ignore */ } return realFetch(input, init); }) as any;
+  const d = (agent as any).d; const origEmit = d.emit;
+  const entries = new Map<string, any>();
+  d.emit = (ev: any) => { if (ev.type === 'log') entries.set(ev.payload.id, { ...ev.payload }); else if (ev.type === 'log-update') { const e = entries.get(ev.payload.id); if (e) Object.assign(e, ev.payload); } return origEmit(ev); };
+  const ask = async (text: string) => {
+    const before = new Set(entries.keys()); const h0 = { ...hosts }; const t0 = Date.now();
+    await agent.handle(text, 'typed');
+    for (let i = 0; i < 120 && agent.state !== 'idle'; i++) await sleep(500);
+    const calls = Object.fromEntries(Object.entries(hosts).map(([k, v]) => [k, v - (h0[k] ?? 0)]).filter(([, v]) => (v as number) > 0));
+    return { ms: Date.now() - t0, log: [...entries.values()].filter((e) => !before.has(e.id)).map((e) => ({ kind: e.kind, text: String(e.text ?? '').slice(0, 500) })), calls };
+  };
+  const hasKey = { gemini: !!getKey('GEMINI_API_KEY'), openai: !!getKey('OPENAI_API_KEY'), anthropic: !!getKey('ANTHROPIC_API_KEY') };
+  step('keys', hasKey);
+  step('startup', { geminiModelAfterStartup: loadSettings().models.gemini, visionAfterStartup: loadSettings().visionModels.gemini, geminiListed: modelCache.gemini.length, openaiListed: modelCache.openai.length, anthropicListed: modelCache.anthropic.length, health: providerHealth.all().map((h) => ({ p: h.provider, status: h.status, models: h.models })) });
+
+  // ---- Gemini: retired model → friendly error + registry → next question works
+  if (hasKey.gemini) {
+    updateSettings({ networkMode: 'online', provider: 'gemini', models: { ...loadSettings().models, gemini: 'gemini-2.5-flash' } });
+    geminiUnavailable.clear();
+    const a1 = await ask('Reply with just the word OK.');
+    for (let i = 0; i < 20 && loadSettings().models.gemini === 'gemini-2.5-flash'; i++) await sleep(500);
+    const picked = loadSettings().models.gemini;
+    const a2 = await ask('Reply with just the word OK.');
+    step('gemini', { first: a1, picked, second: a2, health: providerHealth.get('gemini') });
+    out.pass_gemini_retired = a1.log.some((e) => e.kind === 'error' || /not available|isn't available|no longer|unavailable|retired/i.test(e.text)) && picked !== 'gemini-2.5-flash' && a1.log.concat(a2.log).some((e) => /Gemini model/.test(e.text))
+      && a2.log.some((e) => e.kind === 'assistant' && /ok/i.test(e.text));
+  }
+  // ---- OpenAI: no credits → one request, friendly message with the billing link, no retry loop, TTS skips it
+  if (hasKey.openai) {
+    updateSettings({ networkMode: 'online', provider: 'openai' });
+    const a = await ask('Reply with just the word OK.');
+    const chatCalls = Object.entries(a.calls).filter(([k]) => /api\.openai\.com\/v1\/(chat|responses)/.test(k)).reduce((x, [, v]) => x + (v as number), 0);
+    const h = providerHealth.get('openai');
+    step('openai', { ask: a, chatCalls, health: { status: h.status, lastError: h.lastError }, pausedForBackground: providerHealth.pausedForBackground('openai'), ttsOrder: tts.order('en') });
+    out.pass_openai_quota_or_ok = (h.status === 'quota' && chatCalls === 1 && a.log.some((e) => e.text.includes('https://platform.openai.com/settings/organization/billing')) && !tts.order('en').includes('openai' as any))
+      || (h.status === 'ok' && a.log.some((e) => e.kind === 'assistant')); // if credits were added meanwhile, a normal answer is also correct
+  }
+  // ---- Anthropic: free model list only (a message would be billed)
+  step('anthropic', { keyStored: hasKey.anthropic, modelsListed: modelCache.anthropic.length, health: providerHealth.get('anthropic').status });
+  step('allCloudCalls', hosts);
+  d.emit = origEmit; globalThis.fetch = realFetch;
+  out.passed = Object.keys(out).filter((k) => k.startsWith('pass_') && out[k] === true).length;
+  out.total = Object.keys(out).filter((k) => k.startsWith('pass_')).length;
+  fs.writeFileSync(path.join(paths.logs, 'providers-verify.json'), JSON.stringify(out, null, 2));
+  return out;
+}
+
+/**
+ * v4.7 answer quality of a small local model (qwen2.5:3b) with the old and the new (focused) prompt, through the real
+ * agent in Offline mode. Same questions, history cleared between sets. Scored by simple, stated checks — not a benchmark.
+ * Writes logs/prompts-verify.json.
+ */
+async function verifyPromptsLive(): Promise<Record<string, unknown>> {
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const Q: { q: string; expect: RegExp; tool?: boolean }[] = [
+    { q: 'Hi Sammi!', expect: /hi|hello|hey|help/i },
+    { q: 'What is the capital of Japan?', expect: /tokyo/i },
+    { q: 'How many legs does a spider have?', expect: /\b(eight|8)\b/i },
+    { q: 'What is 17 times 3?', expect: /\b51\b/ },
+    { q: 'Who wrote Romeo and Juliet?', expect: /shakespeare/i },
+    { q: 'Explain what a GPU is in one sentence.', expect: /graphic/i },
+    { q: 'Tell me one fun fact about cats.', expect: /cat/i },
+    { q: 'Write one short sentence about rain.', expect: /rain/i },
+    { q: 'How much RAM is my PC using right now?', expect: /\d+(\.\d+)?\s*(%|gb|percent)/i, tool: true },
+    { q: 'Thanks, that is all.', expect: /welcome|anytime|glad|no problem|happy|sure/i },
+    // the user's own voice transcripts from 2026-12-09 (logs/sammi.log, local), including two misheard ones
+    { q: 'S.A.M.I.I.I.I.I.I.I.I.', expect: /repeat|again|didn.t catch|not sure|unclear|could you|pardon|sorry|what do you|how can i help|yes\?|listening/i },
+    { q: 'Sammy, what happened to your lives?', expect: /repeat|mean|not sure|clarif|sorry|lives|voice|\?/i },
+    { q: 'Sammy, what happened to your voice? Voice.', expect: /voice|speech|speak|audio|sound/i },
+    { q: 'In this offline mode, what services can you still provide for me? And what tools can you still use?', expect: /offline|local|without (the )?internet|this (pc|computer)|files?|apps?|system/i },
+    { q: "How's it going?", expect: /good|great|well|fine|going|thanks/i },
+    { q: 'Why is it taking so long to respond to my questions on any type of conversation?', expect: /model|cpu|gpu|hardware|memory|ram|local|load|slow/i },
+  ];
+  const d = (agent as any).d; const origEmit = d.emit;
+  const entries = new Map<string, any>();
+  d.emit = (ev: any) => { if (ev.type === 'log') entries.set(ev.payload.id, { ...ev.payload }); else if (ev.type === 'log-update') { const e = entries.get(ev.payload.id); if (e) Object.assign(e, ev.payload); } return origEmit(ev); };
+  updateSettings({ networkMode: 'offline', provider: 'ollama' });
+  const model = loadSettings().models.ollama;
+  await ollama.warm(model);
+  const run = async (label: string, small: '0' | '1') => {
+    process.env.SAMMI_SMALL_PROMPT = small;
+    (agent as any).history = [];
+    const rows: any[] = [];
+    for (const item of Q) {
+      const before = new Set(entries.keys()); const t0 = Date.now();
+      await agent.handle(item.q, 'typed');
+      for (let i = 0; i < 240 && agent.state !== 'idle'; i++) await sleep(500);
+      const got = [...entries.values()].filter((e) => !before.has(e.id));
+      const answer = got.filter((e) => e.kind === 'assistant').map((e) => String(e.text ?? '')).join(' ').trim();
+      const tools = got.filter((e) => e.kind === 'tool').map((e) => e.tool);
+      const offTopicTime = !/time|date|clock/i.test(item.q) && /(current|the) (time|date)|what time|time and date|date and time/i.test(answer);
+      const ok = item.expect.test(answer) && !offTopicTime && (!item.tool || tools.length > 0);
+      rows.push({ q: item.q, ok, answer: answer.slice(0, 300), tools, offTopicTime, ms: Date.now() - t0 });
+      log.info(`prompts ${label}: ${ok ? 'OK ' : 'BAD'} ${item.q} → ${answer.slice(0, 120)}`);
+    }
+    return { label, score: rows.filter((r) => r.ok).length, of: rows.length, offTopicTime: rows.filter((r) => r.offTopicTime).length, meanMs: Math.round(rows.reduce((a, r) => a + r.ms, 0) / rows.length), rows };
+  };
+  const before = await run('old prompt', '0');
+  const after = await run('focused small-model prompt', '1');
+  d.emit = origEmit;
+  delete process.env.SAMMI_SMALL_PROMPT;
+  const out = { at: new Date().toISOString(), version: VERSION, model, method: 'Real agent, Offline mode, Ollama ' + model + ', same 16 questions (10 simple + 6 real voice transcripts of the user); check = expected keyword present, no unrequested time/date talk, and a tool used where the question needs live data. Not a benchmark.', before, after };
+  fs.writeFileSync(path.join(paths.logs, 'prompts-verify.json'), JSON.stringify(out, null, 2));
+  return out;
+}
+
 async function verifyWatchdogLive(): Promise<Record<string, unknown>> {
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
   const js = (c: string) => win!.webContents.executeJavaScript(c);
@@ -1040,10 +1611,20 @@ function registerIpc() {
       else if (mentionsName(text) && text.split(/\s+/).length <= 10) triggered = true; // "you're Sammy", "thanks Sammi" — her name anywhere in a short sentence
       else if (agent.state === 'speaking' && text.length > 2) triggered = false;
     }
+    // v4.7: a push-to-talk transcript the recogniser isn't sure about goes to the text box for a check instead of being acted on
+    const minConf = loadSettings().sttMinConfidence;
+    const review = mode === 'ptt' && !!text && r.confidence != null && r.confidence < minConf;
+    if (review) {
+      log.info(`stt low confidence ${r.confidence!.toFixed(2)} < ${minConf} — sent to review: ${text}`);
+      agent.logEntry({ kind: 'system', text: `🎙 I may have misheard (confidence ${Math.round(r.confidence! * 100)}%). I put "${text}" in the text box — fix it if needed and press Enter.` });
+      return { text, lang: r.lang, triggered: false, review: true, confidence: r.confidence };
+    }
     if (triggered && text && !/^\[?(blank_audio|music|silence)\]?$/i.test(text)) agent.handle(text, 'voice');
     else if (triggered && !text && mode === 'wake') agent.say(wakeAck(r.lang, addressTerms(loadSettings().userName, loadSettings().addressAs)), r.lang);
-    return { text, lang: r.lang, triggered };
+    return { text, lang: r.lang, triggered, confidence: r.confidence };
   });
+  ipcMain.handle('services-status', () => servicesView());
+  ipcMain.handle('services-retry', async (_e, id: string) => { if (['ollama', 'llamacpp', 'stt'].includes(id)) await orchestrator.retry(id as any); return servicesView(); });
   ipcMain.handle('vision-frame', (_e, _kind: string, dataUrl: string) => {
     lastCameraFrame = { data: dataUrl, ts: Date.now() };
     while (cameraWaiters.length) cameraWaiters.shift()!(dataUrl);
@@ -1200,7 +1781,7 @@ function registerIpc() {
 
 async function applySettingsPatch(patch: Partial<Settings>): Promise<PublicSettings> {
   const allowed: (keyof Settings)[] = ['provider', 'models', 'sttProvider', 'ttsProvider', 'ttsVoice', 'voice', 'wakeWord', 'pushToTalk', 'screenVision', 'cameraVision', 'language', 'hotkey', 'userName', 'addressAs', 'location',
-    'networkMode', 'thermalMode', 'ollamaKeepAlive', 'ollamaNumCtx', 'gpuUnloadTempC', 'media', 'remote', 'firstRunDone', 'llamacppUrl'];
+    'networkMode', 'thermalMode', 'ollamaKeepAlive', 'ollamaNumCtx', 'gpuUnloadTempC', 'media', 'remote', 'firstRunDone', 'llamacppUrl', 'llamacpp', 'sttMinConfidence'];
   const clean: any = {};
   for (const k of allowed) if (k in patch) clean[k] = (patch as any)[k];
   if (clean.remote) {
@@ -1213,6 +1794,18 @@ async function applySettingsPatch(patch: Partial<Settings>): Promise<PublicSetti
   if (clean.networkMode && !['offline', 'online', 'hybrid'].includes(clean.networkMode)) delete clean.networkMode;
   if ('llamacppUrl' in clean && (typeof clean.llamacppUrl !== 'string' || !isLoopbackUrl(clean.llamacppUrl))) delete clean.llamacppUrl; // local server only
   if (clean.provider && !['ollama', 'gemini', 'openai', 'anthropic', 'llamacpp'].includes(clean.provider)) delete clean.provider;
+  if (clean.llamacpp) {
+    const L: any = {}; const c = clean.llamacpp;
+    if ('manage' in c) L.manage = !!c.manage;
+    if ('exclusive' in c) L.exclusive = !!c.exclusive;
+    if ('gpuLayers' in c && /^(auto|\d{1,3})$/.test(String(c.gpuLayers))) L.gpuLayers = String(c.gpuLayers);
+    if ('port' in c) L.port = Math.max(1024, Math.min(65534, Number(c.port) || 8080));
+    if ('ctx' in c) L.ctx = Math.max(512, Math.min(32768, Number(c.ctx) || 8192));
+    if ('fitMarginMiB' in c) L.fitMarginMiB = Math.max(0, Math.min(4096, Number(c.fitMarginMiB) || 0));
+    for (const k of ['dir', 'model']) if (k in c && typeof c[k] === 'string' && !isExcluded(c[k])) L[k] = c[k];
+    clean.llamacpp = { ...loadSettings().llamacpp, ...L };
+  }
+  if ('sttMinConfidence' in clean) clean.sttMinConfidence = Math.max(0, Math.min(1, Number(clean.sttMinConfidence) || 0));
   if (clean.thermalMode && !['cool', 'balanced', 'performance'].includes(clean.thermalMode)) delete clean.thermalMode;
   const before = loadSettings();
   if (clean.media) {
@@ -1227,7 +1820,7 @@ async function applySettingsPatch(patch: Partial<Settings>): Promise<PublicSetti
       else { md.matureConfirmedAt = new Date().toISOString(); log.info('AUDIT mature mode ENABLED by the user (18+ confirmed in the HUD)'); }
     } else if (md.mature === false && before.media.mature) log.info('AUDIT mature mode disabled');
   }
-  const prev = { hotkey: before.hotkey, thermal: before.thermalMode, mode: before.networkMode, remote: JSON.stringify(before.remote) };
+  const prev = { hotkey: before.hotkey, thermal: before.thermalMode, mode: before.networkMode, remote: JSON.stringify(before.remote), provider: before.provider, stt: before.sttProvider, llama: JSON.stringify(before.llamacpp), ollamaModel: before.models.ollama };
   updateSettings(clean);
   const now = loadSettings();
   if (clean.hotkey && clean.hotkey !== prev.hotkey) registerHotkeys();
@@ -1235,7 +1828,7 @@ async function applySettingsPatch(patch: Partial<Settings>): Promise<PublicSetti
     log.info(`thermal mode ${prev.thermal} → ${now.thermalMode}`);
     applyGpuPreference();
     if ((prev.thermal === 'cool') !== (now.thermalMode === 'cool')) stt.restart().catch(() => {}); // CPU ↔ GPU speech engine
-    if (now.thermalMode === 'cool') { ollama.unloadAll().then((n) => { warmedModel = ''; if (n.length) agent.logEntry({ kind: 'system', text: `❄ Cool mode: unloaded ${n.join(', ')} from VRAM; it loads on demand.` }); }).catch(() => {}); }
+    if (now.thermalMode === 'cool') { unloadOwnOllama().then((n) => { warmedModel = ''; if (n.length) agent.logEntry({ kind: 'system', text: `❄ Cool mode: unloaded ${n.join(', ')} from VRAM; it loads on demand.` }); }).catch(() => {}); }
     telemetry.setInterval(now.thermalMode === 'cool' ? Math.max(3000, now.telemetryIntervalMs) : now.telemetryIntervalMs);
   }
   if (now.networkMode !== prev.mode) {
@@ -1244,6 +1837,11 @@ async function applySettingsPatch(patch: Partial<Settings>): Promise<PublicSetti
     await refreshModels().catch(() => {});
   }
   if (JSON.stringify(now.remote) !== prev.remote) await applyRemote();
+  // v4.7: the orchestrator starts/stops services for the new mode or provider (e.g. llama.cpp ↔ Ollama)
+  if (now.provider !== prev.provider || now.networkMode !== prev.mode || now.sttProvider !== prev.stt || JSON.stringify(now.llamacpp) !== prev.llama || now.models.ollama !== prev.ollamaModel || JSON.stringify(now.remote) !== prev.remote) {
+    if (JSON.stringify(now.llamacpp) !== prev.llama || now.models.ollama !== prev.ollamaModel) { if (llamaMgr.owned) await llamaMgr.stop(); }
+    orchestrator.reconcile('settings changed').then(() => refreshModels(true)).then(() => emit({ type: 'settings', payload: publicSettings() })).catch(() => {});
+  }
   if (clean.userName !== undefined || clean.addressAs !== undefined || clean.location !== undefined) saveProfileNote();
   if (clean.media?.localEngineDir !== undefined) imageEngine.installs(true);
   const ps = publicSettings();
@@ -1293,10 +1891,14 @@ async function shutdown(source: string) {
   try { remote.stop(); } catch { /* ignore */ }
   telemetry.stop();
   scheduler.stop();
+  // v4.7: the orchestrator stops only what S.A.M.M.I. started (reverse dependency order); external servers are left running
+  const stopped = await orchestrator.stopOwned().catch(() => [] as string[]);
   await stt.stop();
   await tts.stop();
   try { imageEngine.stop(); } catch { /* ignore */ }
+  await llamaMgr.stop().catch(() => {});
   if (ollamaChild?.pid) { try { execFileSync('taskkill', ['/T', '/F', '/PID', String(ollamaChild.pid)], { windowsHide: true, stdio: 'ignore', timeout: 5000 }); } catch { /* ignore */ } }
+  log.info('shutdown: stopped own services ' + (stopped.join(', ') || '(none running)'));
   globalShortcut.unregisterAll();
   controlServer?.close();
   tray?.destroy();
@@ -1362,6 +1964,12 @@ app.whenReady().then(async () => {
       await ensureOllama().catch(() => {});
       for (let i = 0; i < 40 && !(await ollama.available()); i++) await new Promise((r) => setTimeout(r, 500));
       try { await verifyAcceptanceLive(acceptance.endsWith('=phase2') ? 2 : 1); } catch (e: any) { log.error('acceptance run failed: ' + (e?.message ?? e)); }
+    } else if (process.argv.includes('--verify-prompts')) {
+      try { const v: any = await verifyPromptsLive(); log.info(`prompts verify: before ${v.before.score}/${v.before.of}, after ${v.after.score}/${v.after.of}`); } catch (e: any) { log.error('prompts verify failed: ' + (e?.stack ?? e)); }
+    } else if (process.argv.includes('--verify-providers')) {
+      try { const v = await verifyProvidersLive(); log.info(`providers verify: ${v.passed}/${v.total}`); } catch (e: any) { log.error('providers verify failed: ' + (e?.stack ?? e)); }
+    } else if (process.argv.includes('--verify-services')) {
+      try { const v = await verifyServicesLive(); log.info(`services verify: ${v.passed}/${v.total}`); } catch (e: any) { log.error('services verify failed: ' + (e?.stack ?? e)); }
     } else
     await runCaptureDemo(win!, emit, () => ({ ...publicSettings(), sttOnline: stt.installed() }), path.join(paths.guide, 'images'), { media: listMedia().find((m) => m.kind === 'video') ?? listMedia()[0], snoozeState: () => scheduler.ramSnoozedUntil, verifyFile: path.join(paths.logs, 'capture-verify.json') });
     if (process.argv.includes('--verify-picker')) { const v = await verifyPickerLive(); log.info('picker verify: ' + JSON.stringify(v.pass)); }
@@ -1370,6 +1978,7 @@ app.whenReady().then(async () => {
     shuttingDown = true;
     telemetry.stop();
     try { imageEngine.stop(); } catch { /* ignore */ } // only an engine this run started
+    await llamaMgr.stop().catch(() => {});
     if (ollamaChild?.pid) { try { await ollama.unloadAll(); execFileSync('taskkill', ['/T', '/F', '/PID', String(ollamaChild.pid)], { windowsHide: true, stdio: 'ignore', timeout: 5000 }); } catch { /* ignore */ } } // only an Ollama this run started
     app.exit(0);
     return;
@@ -1384,7 +1993,7 @@ app.whenReady().then(async () => {
   telemetry.start(st0.thermalMode === 'cool' ? Math.max(3000, st0.telemetryIntervalMs) : st0.telemetryIntervalMs);
   telemetry.on('telemetry', (t) => {
     scheduler.onTelemetry(t);
-    thermalGuard(t.gpu?.temp).catch(() => {});
+    thermalGuard(t.gpu?.temp, t.ram?.percent ?? null).catch(() => {});
     if (win?.isVisible() && !win.isMinimized()) emit({ type: 'telemetry', payload: t });
   });
   log.info(`HUD GPU: ${BOOT_THERMAL === 'performance' ? 'Chromium default' : 'power-saving (force_low_power_gpu)'} · thermal ${BOOT_THERMAL}`);
@@ -1404,12 +2013,16 @@ app.whenReady().then(async () => {
   scheduler.on('brief', () => agent.handle('Give me my daily brief: today\'s weather, my PC health, any pending reminders, and recent system errors. Keep it short.', 'typed'));
 
   stt.onChange = tts.onChange = () => emit({ type: 'settings', payload: publicSettings() });
-  stt.start();
   tts.online = () => internet;
   if (tts.order('en')[0] === 'kokoro') tts.ensureKokoro().catch(() => {}); // offline voice first → warm it up now
   setTimeout(() => { if (tts.order('en')[0] === 'edge') tts.synth('Hi.', 'en', 'edge').catch(() => {}); }, 4000); // first neural sentence is slow cold → warm the path
-  if (PACKAGED) await ensureOllama().catch(() => {});
-  refreshModels().then(() => emit({ type: 'settings', payload: publicSettings() })).catch(() => {});
+  // v4.7: one orchestrator starts what the current mode/provider needs (Ollama, llama.cpp, speech) and watches it
+  const svcT0 = Date.now();
+  orchestrator.reconcile('startup').then((snap) => {
+    log.info(`services ready in ${Date.now() - svcT0} ms: ` + snap.map((r) => `${r.id}=${r.state}${r.owner === 'external' ? '(external)' : ''}`).join(' '));
+    return refreshModels(true);
+  }).then(() => emit({ type: 'settings', payload: publicSettings() })).catch((e) => log.warn('service startup: ' + e?.message));
+  orchestrator.startMonitor(20_000);
   calibrateEngine().catch(() => {});
   setInterval(() => { if (remote.running && !remote.pin) refreshPairing(true).catch(() => {}); }, 60_000);
   let bootChecks = 0;

@@ -7,6 +7,7 @@ import { createLogger } from './logger';
 import { openaiTranscribe } from './providers/openai';
 import { geminiTranscribe } from './providers/gemini';
 import { detectLang } from './lang';
+import { providerHealth } from './providerHealth';
 import type { Lang } from '../shared/types';
 
 const log = createLogger('stt');
@@ -17,6 +18,10 @@ export class SttService {
   error = '';
   /** called whenever ready/error changes so the HUD pill never goes stale */
   onChange: () => void = () => {};
+
+  /** v4.7: for the service dashboard. */
+  get running() { return !!this.child; }
+  get pid() { return this.child?.pid; }
 
   pythonExe() { return path.join(paths.venv, 'Scripts', 'python.exe'); }
   installed() { return fs.existsSync(this.pythonExe()); }
@@ -56,25 +61,26 @@ export class SttService {
   /** Restart the worker (e.g. thermal mode switched CPU ↔ GPU). */
   async restart() { await this.stop(); await new Promise((r) => setTimeout(r, 400)); this.start(); }
 
-  async transcribe(wav: Buffer): Promise<{ text: string; lang: Lang }> {
+  async transcribe(wav: Buffer): Promise<{ text: string; lang: Lang; confidence?: number; engine?: string }> {
     const s = loadSettings();
     const forced = s.language === 'auto' ? undefined : s.language;
     const pref = s.sttProvider;
     // Offline mode never sends audio to the cloud.
-    const order: ('local' | 'openai' | 'gemini')[] = s.networkMode === 'offline' ? ['local'] : [pref, 'local', 'openai', 'gemini'].filter((v, i, a) => a.indexOf(v) === i) as any;
+    const order: ('local' | 'openai' | 'gemini')[] = s.networkMode === 'offline' ? ['local'] : ([pref, 'local', 'openai', 'gemini'].filter((v, i, a) => a.indexOf(v) === i) as ('local' | 'openai' | 'gemini')[]).filter((p) => p === 'local' || !providerHealth.pausedForBackground(p));
     let lastErr: unknown = null;
     for (const p of order) {
       try {
         if (p === 'local') {
           if (!this.ready) continue;
-          const r = await fetch(`http://127.0.0.1:${s.sttPort}/transcribe?lang=${forced ?? 'auto'}`, { method: 'POST', body: new Uint8Array(wav), headers: { 'Content-Type': 'audio/wav' }, signal: AbortSignal.timeout(30000) });
+          const hint = [s.location?.split(',')[0], s.userName].filter(Boolean).join(', ').slice(0, 120);
+          const r = await fetch(`http://127.0.0.1:${s.sttPort}/transcribe?lang=${forced ?? 'auto'}${hint ? '&hint=' + encodeURIComponent(hint) : ''}`, { method: 'POST', body: new Uint8Array(wav), headers: { 'Content-Type': 'audio/wav' }, signal: AbortSignal.timeout(30000) });
           const j: any = await r.json();
           if (!r.ok) throw new Error(j.error);
-          log.info(`local stt ${j.ms}ms lang=${j.language}`);
-          return { text: j.text, lang: j.language === 'bn' ? 'bn' : detectLang(j.text) };
+          log.info(`local stt ${j.ms}ms lang=${j.language} confidence=${j.confidence ?? '?'}`);
+          return { text: j.text, lang: j.language === 'bn' ? 'bn' : detectLang(j.text), confidence: typeof j.confidence === 'number' ? j.confidence : undefined, engine: 'local' };
         }
         if (p === 'openai' && getKey('OPENAI_API_KEY')) { const r = await openaiTranscribe(wav, forced); return { text: r.text, lang: detectLang(r.text) }; }
-        if (p === 'gemini' && getKey('GEMINI_API_KEY')) { const r = await geminiTranscribe(wav, s.models.gemini || 'gemini-2.5-flash'); return { text: r.text, lang: detectLang(r.text) }; }
+        if (p === 'gemini' && getKey('GEMINI_API_KEY')) { const r = await geminiTranscribe(wav, s.models.gemini); return { text: r.text, lang: detectLang(r.text) }; }
       } catch (e) { lastErr = e; log.warn(`stt ${p} failed`, String(e)); }
     }
     throw new Error(lastErr ? String(lastErr) : s.networkMode === 'offline' ? 'Local voice engine is not ready (still loading, or not installed) and Offline mode blocks cloud speech-to-text.' : 'No speech-to-text engine available yet (local model still loading, and no cloud key set).');

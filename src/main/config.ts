@@ -27,6 +27,10 @@ export interface Settings {
   ollamaUrl: string;
   /** llama.cpp llama-server address (loopback only). */
   llamacppUrl: string;
+  /** v4.7: a llama-server that S.A.M.M.I. starts, monitors and stops itself (llamaserver.ts). */
+  llamacpp: LlamaCppSettings;
+  /** v4.7: transcripts below this confidence (0–1) are shown for review instead of being acted on. 0 = never. */
+  sttMinConfidence: number;
   controlPort: number;
   sttPort: number;
   userName: string;
@@ -49,6 +53,23 @@ export interface Settings {
   media: MediaSettings;
   remote: RemoteSettings;
   firstRunDone: boolean;
+}
+
+export interface LlamaCppSettings {
+  /** Start llama-server automatically when llama.cpp is the chosen provider, and stop it when it is not. */
+  manage: boolean;
+  /** Folder with llama-server.exe ('' = H:\S.A.M.M.I\Engines\llama.cpp or the data folder's Engines\llama.cpp). */
+  dir: string;
+  /** GGUF file ('' = the GGUF of the Ollama chat model, so nothing is downloaded twice). */
+  model: string;
+  port: number;
+  ctx: number;
+  /** 'auto' = fit to free VRAM (llama-server --fit), or a fixed layer count. */
+  gpuLayers: string;
+  /** VRAM (MiB) kept free for Windows and other work when fitting; 0 = from the thermal profile. */
+  fitMarginMiB: number;
+  /** Never keep the same model loaded in both Ollama and llama.cpp. */
+  exclusive: boolean;
 }
 
 /** A phone paired with a one-time PIN. Only a SHA-256 of its token is stored; revoking deletes it. */
@@ -138,6 +159,8 @@ export const DEFAULT_SETTINGS: Settings = {
   maxAgentSteps: 6,
   ollamaUrl: 'http://127.0.0.1:11434',
   llamacppUrl: 'http://127.0.0.1:8080',
+  llamacpp: { manage: true, dir: '', model: '', port: 8080, ctx: 8192, gpuLayers: 'auto', fitMarginMiB: 0, exclusive: true },
+  sttMinConfidence: 0.55,
   controlPort: 47823,
   sttPort: 47824,
   userName: 'Ahnaf Khan Sadaf',

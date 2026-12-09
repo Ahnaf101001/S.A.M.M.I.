@@ -1,7 +1,7 @@
 {
   "name": "sammi",
   "productName": "S.A.M.M.I.",
-  "version": "4.6.0",
+  "version": "4.7.0",
   "description": "S.A.M.M.I. - Smart Autonomous Multimodal Machine Intelligence. Local-first Windows desktop AI assistant.",
   "main": "dist/main/main.js",
   "private": true,

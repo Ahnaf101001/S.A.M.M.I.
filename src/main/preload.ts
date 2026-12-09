@@ -5,6 +5,8 @@ const bridge: SammiBridge = {
   onEvent: (cb) => { ipcRenderer.on('hud', (_e, ev: HudEvent) => cb(ev)); },
   submitText: (text, source) => ipcRenderer.invoke('submit-text', text, source),
   submitAudio: (wav, mode) => ipcRenderer.invoke('submit-audio', wav, mode),
+  servicesStatus: () => ipcRenderer.invoke('services-status'),
+  servicesRetry: (id) => ipcRenderer.invoke('services-retry', id),
   submitVisionFrame: (kind, dataUrl) => ipcRenderer.invoke('vision-frame', kind, dataUrl),
   resolveApproval: (id, approved) => ipcRenderer.invoke('approval', id, approved),
   cancel: () => ipcRenderer.invoke('cancel'),

@@ -82,6 +82,8 @@ export interface PublicSettings {
   keyChecks: Partial<Record<'gemini' | 'openai' | 'anthropic', { status: 'valid' | 'invalid' | 'limited' | 'unreachable' | 'missing' | 'error'; httpStatus?: number; detail: string; checkedAt: number }>>;
   llamacppOnline?: boolean;
   llamacppUrl?: string;
+  llamacpp?: { manage: boolean; gpuLayers: string; exclusive: boolean; port: number; ctx: number; model: string; installed: boolean; cuda: boolean };
+  sttMinConfidence?: number;
   sttProvider: 'local' | 'openai' | 'gemini';
   ttsProvider: TtsEngine;
   ttsVoice: string;
@@ -137,14 +139,17 @@ export interface PublicSettings {
 }
 
 export interface HudEvent {
-  type: 'state' | 'log' | 'log-update' | 'telemetry' | 'approval' | 'approval-clear' | 'speak' | 'speak-audio' | 'stop-speaking' | 'settings' | 'toast' | 'demo' | 'camera-request' | 'listen' | 'visibility' | 'media' | 'studio' | 'memory';
+  type: 'state' | 'log' | 'log-update' | 'telemetry' | 'approval' | 'approval-clear' | 'speak' | 'speak-audio' | 'stop-speaking' | 'settings' | 'toast' | 'demo' | 'camera-request' | 'listen' | 'visibility' | 'media' | 'studio' | 'memory' | 'services';
   payload: unknown;
 }
 
 export interface SammiBridge {
   onEvent(cb: (ev: HudEvent) => void): void;
   submitText(text: string, source: 'typed' | 'voice'): Promise<void>;
-  submitAudio(wav: ArrayBuffer, mode: 'ptt' | 'wake'): Promise<{ text: string; lang: Lang; triggered: boolean }>;
+  submitAudio(wav: ArrayBuffer, mode: 'ptt' | 'wake'): Promise<{ text: string; lang: Lang; triggered: boolean; review?: boolean; confidence?: number }>;
+  /** v4.7 service orchestrator: live status of every service (+ RAM, model ownership, provider health). */
+  servicesStatus(): Promise<ServicesView>;
+  servicesRetry(id: string): Promise<ServicesView>;
   submitVisionFrame(kind: 'camera', dataUrl: string): Promise<void>;
   resolveApproval(id: string, approved: boolean): Promise<void>;
   cancel(): Promise<void>;
@@ -198,4 +203,19 @@ export interface StudioRequest {
   prompt: string; negative?: string; sampler?: string; scheduler?: string; steps?: number | ''; cfg?: number | ''; seed?: number | '';
   aspect?: string; quality?: string; profile?: string; engine?: 'auto' | 'local' | 'cloud';
   file?: string; /** Id from pickReference (temporary reference store). */ ref?: string; mask?: string; strength?: number; pad?: { left: number; top: number; right: number; bottom: number };
+}
+
+/** v4.7 Settings → Services. */
+export interface ServiceRow {
+  id: string; name: string; state: string; installed: boolean; required: boolean; reason: string;
+  port?: number; pid?: number; model?: string; ramMB?: number; vramMB?: number; startMs?: number; lastError?: string;
+  owner: 'sammi' | 'external' | 'none'; restarts: number; checkedAt: number; detail?: string;
+}
+export interface ServicesView {
+  services: ServiceRow[];
+  models: { service: string; model: string; digest?: string; ramMB?: number; vramMB?: number; owner: string }[];
+  duplicates: string[];
+  providers: { provider: string; status: string; lastError: string; lastOk: number; models: number; latencyMs: number }[];
+  vram: { totalMiB: number; usedMiB: number; freeMiB: number } | null;
+  hold: { reason: string; since: number };
 }

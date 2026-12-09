@@ -8,6 +8,7 @@ import * as path from 'path';
 import { spawn, ChildProcess, execFileSync } from 'child_process';
 import { paths, ensureDir } from './paths';
 import { loadSettings, getKey, TtsEngine, VoiceSettings } from './config';
+import { providerHealth, classifyThrown } from './providerHealth';
 import { createLogger } from './logger';
 import { VOICE_STYLE } from './persona';
 import type { Lang } from '../shared/types';
@@ -102,7 +103,8 @@ class TtsService {
     const s = loadSettings();
     return engineOrder(s.ttsProvider, lang, {
       online: s.networkMode !== 'offline' && this.online(),
-      keys: { openai: !!getKey('OPENAI_API_KEY'), elevenlabs: !!getKey('ELEVENLABS_API_KEY') },
+      // v4.7: a provider that just reported no credits/quota is skipped for a while instead of failing every sentence
+      keys: { openai: !!getKey('OPENAI_API_KEY') && !providerHealth.pausedForBackground('openai'), elevenlabs: !!getKey('ELEVENLABS_API_KEY') && !providerHealth.pausedForBackground('elevenlabs') },
       kokoro: this.kokoroInstalled(),
     });
   }
@@ -132,6 +134,10 @@ class TtsService {
       } catch (e) {
         this.lastError = `${engine}: ${String((e as Error)?.message ?? e).slice(0, 120)}`;
         log.warn(`${engine} tts failed: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
+        if (engine === 'openai' || engine === 'elevenlabs') {
+          const c = classifyThrown(engine, e);
+          if (c.kind === 'quota') { providerHealth.fail(engine, c); log.warn(`${engine} has no credits — skipped for speech for ${providerHealth.quotaPauseMs / 60000} min`); }
+        }
       }
     }
     if (!only && this.lastEngine !== 'system') { this.lastEngine = 'system'; this.onChange(); }
@@ -164,7 +170,7 @@ async function openaiTts(text: string, voice: string): Promise<Buffer> {
     headers: { Authorization: 'Bearer ' + getKey('OPENAI_API_KEY'), 'Content-Type': 'application/json' },
     body: JSON.stringify({ model: 'gpt-4o-mini-tts', voice: voice || 'shimmer', input: text, response_format: 'mp3', instructions: VOICE_STYLE }),
   });
-  if (!r.ok) throw new Error(`openai tts ${r.status}: ${(await r.text()).slice(0, 160)}`);
+  if (!r.ok) throw new Error(`openai tts ${r.status}: ${(await r.text()).slice(0, 800)}`); // whole error body: the quota code comes after the message
   return Buffer.from(await r.arrayBuffer());
 }
 

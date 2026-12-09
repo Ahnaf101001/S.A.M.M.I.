@@ -141,6 +141,7 @@
             <button data-tab="media" class="tab">Media Studio</button>
             <button data-tab="voice" class="tab">Voice &amp; You</button>
             <button data-tab="remote" class="tab">Phone App</button>
+            <button data-tab="services" class="tab">Services</button>
           </nav>
           <button id="btn-settings-close" class="icon-btn ml-auto" title="Close (Esc)">✕</button>
         </div>
@@ -284,6 +285,18 @@
             <ul id="remote-devices" class="space-y-1 rounded-lg border border-cyan-400/10 bg-slate-950/50 p-2 text-[12px] text-slate-300"></ul>
             <div class="mt-1 flex gap-2"><button id="btn-revoke-all" class="ghost-btn text-rose-300">Revoke all phones</button><span class="text-[11px] leading-snug text-slate-500">Revoking ends that phone's key at once. A phone set up by typing the access key also needs <b>New key</b>.</span></div></div>
           <div class="field col-span-2"><span>Away from home</span><div class="text-[12px] leading-snug text-slate-400">Use a private tunnel such as Tailscale or Cloudflare Tunnel to this port and enter that URL in the app. Without the PC, the app still works standalone with your own Gemini/OpenAI key.</div></div>
+        </div>
+
+        <!-- Services (v4.7) -->
+        <div class="tab-pane hidden text-[13px]" data-pane="services">
+          <div class="mb-2 flex items-center gap-3"><div class="text-[12px] leading-snug text-slate-400">What S.A.M.M.I. needs for the current mode and provider, checked live (a service only shows <b>healthy</b> after it answers its health check). <b>Owner</b> says whether S.A.M.M.I. started it (and will stop it) or it was already running.</div><button id="btn-svc-refresh" class="ghost-btn ml-auto">↻ Check now</button></div>
+          <table class="w-full text-[12px]"><thead class="text-left text-[10px] uppercase tracking-wider text-slate-500"><tr><th class="py-1">Service</th><th>State</th><th>Owner</th><th>Port / PID</th><th>Model / detail</th><th>RAM</th><th></th></tr></thead><tbody id="svc-rows"></tbody></table>
+          <div id="svc-models" class="mt-3 text-[12px] leading-snug text-slate-300"></div>
+          <div id="svc-providers" class="mt-3 text-[12px] leading-snug text-slate-300"></div>
+          <div class="mt-3 grid grid-cols-2 gap-x-6 gap-y-3">
+            <label class="field"><span>Manage llama.cpp automatically</span><button id="tg-llama-manage" class="toggle"><i></i></button></label>
+            <label class="field"><span>llama.cpp GPU layers</span><select id="sel-llama-ngl" class="text-in"><option value="auto">Auto — fit to free VRAM (recommended)</option><option value="0">0 — CPU only</option><option value="16">16</option><option value="24">24</option><option value="99">All</option></select></label>
+          </div>
         </div>
       </div>
     </div>

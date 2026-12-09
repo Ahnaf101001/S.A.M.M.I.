@@ -7,6 +7,8 @@ HTTP API (127.0.0.1 only):
 """
 import argparse
 import io
+import math
+import re
 import json
 import os
 import sys
@@ -51,7 +53,7 @@ def load_model(name: str, device_pref: str, models_dir: str):
     STATE["error"] = str(last)
 
 
-def transcribe(wav: bytes, lang: str):
+def transcribe(wav: bytes, lang: str, hint: str = ""):
     m = STATE["model"]
     t0 = time.time()
     language = None if lang in ("", "auto") else lang
@@ -71,9 +73,22 @@ def transcribe(wav: bytes, lang: str):
         segments, info = m.transcribe(io.BytesIO(wav), language=language, beam_size=3, vad_filter=True,
                                       vad_parameters={"min_silence_duration_ms": 300},
                                       condition_on_previous_text=False,
-                                      hotwords=None if language == "bn" else "Sammy, S.A.M.M.I.")
-        text = " ".join(s.text.strip() for s in segments).strip()
-    return {"text": text, "language": language or info.language, "prob": round(float(prob or info.language_probability), 3), "ms": int((time.time() - t0) * 1000)}
+                                      hotwords=None if language == "bn" else ", ".join(["Sammy, S.A.M.M.I."] + ([hint] if hint else [])))
+        segs = list(segments)
+        text = " ".join(s.text.strip() for s in segs).strip()
+    # v4.7 confidence: duration-weighted mean token log-probability → probability, damped when Whisper thinks the
+    # audio holds no speech. Low values mean "probably misheard" (the app then asks the user to check the text).
+    conf, avg_lp, no_speech = 0.0, None, None
+    if segs:
+        dur = [max(0.05, float(s.end) - float(s.start)) for s in segs]
+        avg_lp = sum(float(s.avg_logprob) * d for s, d in zip(segs, dur)) / sum(dur)
+        no_speech = max(float(s.no_speech_prob) for s in segs)
+        conf = math.exp(avg_lp)
+        if no_speech > 0.6:
+            conf *= (1.0 - no_speech)
+    return {"text": text, "language": language or info.language, "prob": round(float(prob or info.language_probability), 3),
+            "confidence": round(min(1.0, max(0.0, conf)), 3), "avg_logprob": None if avg_lp is None else round(avg_lp, 3),
+            "no_speech_prob": None if no_speech is None else round(no_speech, 3), "ms": int((time.time() - t0) * 1000)}
 
 
 def decode(wav: bytes):
@@ -111,8 +126,10 @@ class Handler(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length", "0"))
         wav = self.rfile.read(n)
         lang = parse_qs(u.query).get("lang", ["auto"])[0]
+        # v4.7: names Whisper should expect (the user's city and name), e.g. "Dhaka" instead of "DACA"
+        hint = re.sub(r"[^\w ,.'-]", "", parse_qs(u.query).get("hint", [""])[0])[:120]
         try:
-            self._json(200, transcribe(wav, lang))
+            self._json(200, transcribe(wav, lang, hint))
         except Exception as e:
             self._json(500, {"error": str(e)})
 

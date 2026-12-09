@@ -10,6 +10,7 @@ import { PERSONA, nameBanter, polish, isCloser, userBlock, addressTerms } from '
 import { detectLang, parseConfirmation } from './lang';
 import { loadSettings, getKey } from './config';
 import { getProvider, ollama, llamacpp, ChatMessage, ToolsUnsupportedError, ToolCall } from './providers';
+import { classifyThrown, providerHealth, type ClassifiedError } from './providerHealth';
 import { paths, ensureDir } from './paths';
 import { listNotes, vaultRoot } from './vault';
 import { argsTouchExcluded, EXCLUSION_REFUSAL } from './exclusion';
@@ -27,7 +28,18 @@ export interface AgentDeps {
   latestCamera?: () => string | null;
   /** Live availability of Ollama / cloud keys / internet (for Offline · Hybrid · Online routing). */
   availability?: () => Availability;
+  /** v4.7: a cloud/local provider call failed with a classified reason (quota, retired model, auth …). */
+  onProviderError?: (provider: ProviderId, c: ClassifiedError, model: string) => void;
 }
+
+/** v4.7: parameter count from a model name ("qwen2.5:3b", "qwen2.5-3b", "llama3.2:1b") — small local models get a focused prompt. */
+export function modelSizeB(name: string): number | null {
+  const m = /(?:^|[:\-_ /])(\d+(?:\.\d+)?)b(?:$|[\-_:. ])/i.exec(name || '');
+  return m ? parseFloat(m[1]) : null;
+}
+/** SAMMI_SMALL_PROMPT=0 turns the focused small-model prompt off (before/after measurement only). */
+const SMALL_PROMPT = () => process.env.SAMMI_SMALL_PROMPT !== '0';
+export const isSmallModel = (name: string) => { const b = modelSizeB(name); return b !== null && b <= 4; };
 
 /** Tools always offered to the local model, plus the best keyword matches (keeps small models accurate and prompts short). */
 const CORE_TOOLS = ['web_search', 'system_telemetry', 'vault_search', 'open_app', 'get_datetime', 'generate_image'];
@@ -183,8 +195,12 @@ export class Agent {
     } catch (e: any) {
       if (ac.signal.aborted) return;
       log.error('handle failed', e);
-      this.logEntry({ kind: 'error', text: e?.message ?? String(e) });
-      this.say(lang === 'bn' ? 'দুঃখিত, একটি সমস্যা হয়েছে।' : 'Sorry, something went wrong: ' + String(e?.message ?? e).slice(0, 140), lang);
+      // v4.7: provider failures (no credits, retired model, bad key, rate limit) become a plain explanation — no retry loop
+      const c = classifyThrown(this.active, e, this.model());
+      if (c.kind !== 'unknown') { providerHealth.fail(this.active, c); this.d.onProviderError?.(this.active, c, this.model()); }
+      const msg = c.kind !== 'unknown' ? c.message : (e?.message ?? String(e));
+      this.logEntry({ kind: 'error', text: msg });
+      this.say(lang === 'bn' ? 'দুঃখিত, একটি সমস্যা হয়েছে।' : c.kind !== 'unknown' ? msg.replace(/\s*\(https?:[^)]+\)/g, '') : 'Sorry, something went wrong: ' + String(e?.message ?? e).slice(0, 140), lang);
     } finally {
       if (this.abort === ac) this.abort = null;
       if (!this.speakingPending && this.state !== 'approval') this.setState('idle');
@@ -295,6 +311,22 @@ export class Agent {
   /** Tools allowed in the current network mode (web tools are off in Offline mode). */
   private allowedTool(t: ToolDef) { const s = loadSettings(); return toolAllowed(t.domain, s.networkMode, this.avail().internet).ok; }
 
+  /** v4.7: focused prompt for small local models (≤ 4 B): short persona, stay on the latest message, ask when unclear. */
+  smallPrompt(lang: Lang) {
+    const s = loadSettings();
+    const now = new Date();
+    return `You are Sammy (S.A.M.M.I.), a confident, warm, slightly witty voice assistant that runs the user's Windows PC.
+${userBlock(s.userName, s.addressAs)}
+Current time: ${now.toLocaleString()} (${Intl.DateTimeFormat().resolvedOptions().timeZone}). Home location: ${s.location}.
+RULES
+- Answer ONLY the user's latest message, in 1–2 short spoken sentences. Do not bring up earlier topics, the time or the date, and do not suggest other actions unless asked.
+- If the message looks garbled or makes no sense (speech recognition can mishear), ask one short clarifying question instead of guessing.
+- Use a tool only when the request needs live data or an action on the PC. Never claim you did something without a tool result. Never invent numbers or facts.
+- Never sexual content, nothing involving minors. No markdown.
+- Network mode is ${s.networkMode.toUpperCase()}${s.networkMode === 'offline' ? ' — no internet tools; say live data is unavailable.' : '.'}
+- ${lang === 'bn' ? 'Reply in Bangla (Bangla script), briefly.' : 'Reply in English unless the user writes in Bangla.'}`;
+  }
+
   systemPrompt(lang: Lang) {
     const s = loadSettings();
     let prefs = '';
@@ -336,8 +368,11 @@ ${prefs ? `KNOWN USER PREFERENCES (from memory vault):\n${prefs}\n` : ''}`;
     parent.addEventListener('abort', onParent, { once: true });
     let timer = setTimeout(() => ac.abort('stall'), firstTokenMs);
     const userOnToken = opts.onToken;
+    const t0 = Date.now();
     try {
-      return await provider.chat({ ...opts, signal: ac.signal, onToken: (t) => { clearTimeout(timer); timer = setTimeout(() => ac.abort('stall'), 60000); userOnToken?.(t); } });
+      const r = await provider.chat({ ...opts, signal: ac.signal, onToken: (t) => { clearTimeout(timer); timer = setTimeout(() => ac.abort('stall'), 60000); userOnToken?.(t); } });
+      providerHealth.ok(provider.id, Date.now() - t0);
+      return r;
     } catch (e) {
       if (ac.signal.reason === 'stall' && !parent.aborted) throw new Error('The model stopped responding (it may still be loading, or the PC is low on memory). Try again, choose a smaller model, or switch to Gemini/OpenAI in Settings.');
       throw e;
@@ -367,9 +402,11 @@ ${prefs ? `KNOWN USER PREFERENCES (from memory vault):\n${prefs}\n` : ''}`;
 
     // Local small models get a focused tool subset (faster prompt processing, fewer wrong calls); cloud models get every allowed tool.
     const allowed = this.d.registry.list().filter((t) => this.allowedTool(t));
-    const offered = isLocalProvider(pid) ? selectTools(text, allowed) : allowed;
+    const small = SMALL_PROMPT() && isLocalProvider(pid) && isSmallModel(model);
+    const offered = isLocalProvider(pid) ? selectTools(text, allowed, small ? 8 : 14) : allowed;
     const names = new Set(offered.map((t) => t.name));
-    const msgs: ChatMessage[] = [{ role: 'system', content: this.systemPrompt(lang) + (promptMode ? this.promptToolCatalog(offered) : '') }, ...this.history.slice(isLocalProvider(pid) ? -8 : -12), userMsg];
+    const sys = small ? this.smallPrompt(lang) : this.systemPrompt(lang);
+    const msgs: ChatMessage[] = [{ role: 'system', content: sys + (promptMode ? this.promptToolCatalog(offered) : '') }, ...this.history.slice(small ? -4 : isLocalProvider(pid) ? -8 : -12), userMsg];
     const tools = promptMode ? undefined : this.d.registry.toFunctionSchemas((t) => names.has(t.name));
     let logId: string | null = null;
 
@@ -427,9 +464,10 @@ ${prefs ? `KNOWN USER PREFERENCES (from memory vault):\n${prefs}\n` : ''}`;
   /** Fast-path tool already ran; let the LLM phrase the answer (no tools, streaming). */
   private async answerWithContext(text: string, lang: Lang, tool: string, res: ToolResult, ac: AbortController, t0: number) {
     const provider = getProvider(this.active);
+    const small = SMALL_PROMPT() && isLocalProvider(this.active) && isSmallModel(this.model());
     const msgs: ChatMessage[] = [
-      { role: 'system', content: this.systemPrompt(lang) },
-      ...this.history.slice(-6),
+      { role: 'system', content: small ? this.smallPrompt(lang) : this.systemPrompt(lang) },
+      ...this.history.slice(small ? -2 : -6),
       { role: 'user', content: `${text}\n\n[Live data from tool ${tool}]\n${res.summary.slice(0, 7000)}\n\nAnswer my request using this data — brief, conversational, in your own voice. If it failed, say what went wrong and the fix in one sentence.` },
     ];
     let logId: string | null = null, buffer = '', full = '', spoke = false;

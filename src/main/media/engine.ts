@@ -158,6 +158,8 @@ const health = async (e: { kind: EngineKind; url: string }) => {
 export class ImageEngineManager {
   private child: ChildProcess | null = null;
   private starting: Promise<boolean> | null = null;
+  /** Kind of the engine process S.A.M.M.I. started (only one engine runs at a time on a small GPU). */
+  childKind: EngineKind | null = null;
   private idleTimer: NodeJS.Timeout | null = null;
   private stopTimer: NodeJS.Timeout | null = null;
   private cached: { at: number; list: EngineInstall[] } | null = null;
@@ -188,6 +190,15 @@ export class ImageEngineManager {
     if (!e) return false;
     if (await health(e)) { this.active = e; return true; }
     if (this.starting) return this.starting;
+    // v4.7: the user switched ComfyUI ↔ Forge while our other engine runs — stop it first (both don't fit on 4 GB).
+    if (this.child && this.childKind && this.childKind !== e.kind) {
+      const old = this.child;
+      this.log(`image engine: stopping ${this.childKind} before starting ${e.kind} (one engine at a time)`);
+      note(`Stopping ${this.childKind === 'comfyui' ? 'ComfyUI' : 'Forge'} first — only one image engine fits in GPU memory.`);
+      const gone = new Promise<void>((r) => old.once('exit', () => r()));
+      this.stop();
+      await Promise.race([gone, new Promise((r) => setTimeout(r, 20000))]);
+    }
     this.starting = (async () => {
       try {
         if (!this.child) {
@@ -202,9 +213,10 @@ export class ImageEngineManager {
           const env = engineEnv({ ...e, args: flags });
           const child = spawn(e.python, args, { cwd: e.cwd, windowsHide: true, stdio: ['ignore', out, out], env });
           this.child = child;
+          this.childKind = e.kind;
           // Only this process's own exit may clear this.child: a stopped engine can take seconds to exit (ComfyUI frees
           // ~6 GB of pinned memory first), and its late exit event must not mark a newly started engine as crashed.
-          child.on('exit', (code) => { this.log(`image engine exited (${code}) · ${e.kind} pid ${child.pid}`); if (this.child === child) this.child = null; try { fs.closeSync(out); } catch { /* ignore */ } });
+          child.on('exit', (code) => { this.log(`image engine exited (${code}) · ${e.kind} pid ${child.pid}`); if (this.child === child) { this.child = null; this.childKind = null; } try { fs.closeSync(out); } catch { /* ignore */ } });
         }
         const t0 = Date.now();
         while (Date.now() - t0 < timeoutMs) {
@@ -248,6 +260,7 @@ export class ImageEngineManager {
     if (this.stopTimer) clearTimeout(this.stopTimer);
     const pid = this.child?.pid;
     this.child = null;
+    this.childKind = null;
     this.active = null; // the next job picks the engine again (the user may have switched ComfyUI ↔ Forge)
     if (pid) { try { require('child_process').execFileSync('taskkill', ['/T', '/F', '/PID', String(pid)], { windowsHide: true, stdio: 'ignore', timeout: 5000 }); } catch { /* already gone */ } }
   }

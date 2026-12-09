@@ -634,7 +634,7 @@ export async function comfyImg2Img(url: string, src: { buf: Buffer; ext: string 
  * The result is composited back over the original with the same mask, so unmasked pixels stay untouched.
  */
 export function comfyMaskedGraph(ckpt: string, mode: 'inpaint' | 'outpaint', names: { src: string; mask?: string }, r: ImageRequest, denoise: number, gen: { width: number; height: number },
-  o: { tune?: SamplerTune; upscaler?: string; target?: { width: number; height: number }; pad?: Pad; feather?: number }) {
+  o: { tune?: SamplerTune; upscaler?: string; target?: { width: number; height: number }; pad?: Pad; feather?: number; seamFix?: boolean; seamDenoise?: number }) {
   const sdxl = /xl|sdxl|pony|illustrious/i.test(ckpt);
   const scale = (image: [string, number]) => ({ class_type: 'ImageScale', inputs: { upscale_method: 'lanczos', width: gen.width, height: gen.height, crop: 'disabled', image } });
   const g: Record<string, any> = {
@@ -672,6 +672,24 @@ export function comfyMaskedGraph(ckpt: string, mode: 'inpaint' | 'outpaint', nam
   g['27'] = { class_type: 'ImageToMask', inputs: { image: ['26', 0], channel: 'red' } };
   g['24'] = { class_type: 'ImageCompositeMasked', inputs: { destination: ['2', 0], source: ['8', 0], x: 0, y: 0, resize_source: false, mask: ['27', 0] } };
   let image: [string, number] = ['24', 0];
+  // v4.7 seam pass (outpaint): re-sample only a band straddling the old/new boundary at low denoise, so texture and
+  // lighting run across it instead of meeting at a line. Band = mask grown by w minus mask shrunk by w, feathered.
+  if (mode === 'outpaint' && o.seamFix !== false) {
+    const w = Math.max(16, Math.round(Math.max(gen.width, gen.height) / 24));
+    g['40'] = { class_type: 'GrowMask', inputs: { mask: ['22', 0], expand: w, tapered_corners: true } };
+    g['41'] = { class_type: 'GrowMask', inputs: { mask: ['22', 0], expand: -w, tapered_corners: true } };
+    g['42'] = { class_type: 'MaskComposite', inputs: { destination: ['40', 0], source: ['41', 0], x: 0, y: 0, operation: 'subtract' } };
+    g['43'] = { class_type: 'MaskToImage', inputs: { mask: ['42', 0] } };
+    g['44'] = { class_type: 'ImageBlur', inputs: { image: ['43', 0], blur_radius: Math.min(31, Math.round(w / 2)), sigma: w / 4 } };
+    g['45'] = { class_type: 'ImageToMask', inputs: { image: ['44', 0], channel: 'red' } };
+    g['46'] = { class_type: 'VAEEncode', inputs: { pixels: ['24', 0], vae: ['4', 2] } };
+    g['47'] = { class_type: 'SetLatentNoiseMask', inputs: { samples: ['46', 0], mask: ['45', 0] } };
+    const sd = o.seamDenoise ?? 0.4;
+    g['48'] = { class_type: 'KSampler', inputs: { seed: r.seed + 1, steps: Math.max(12, Math.ceil(r.steps * 0.6)), cfg: o.tune?.cfg ?? (sdxl ? 6 : 7), sampler_name: o.tune?.sampler ?? 'euler_ancestral', scheduler: o.tune?.scheduler ?? 'normal', denoise: sd, model: ['4', 0], positive: ['6', 0], negative: ['7', 0], latent_image: ['47', 0] } };
+    g['49'] = { class_type: 'VAEDecode', inputs: { samples: ['48', 0], vae: ['4', 2] } };
+    g['50'] = { class_type: 'ImageCompositeMasked', inputs: { destination: ['24', 0], source: ['49', 0], x: 0, y: 0, resize_source: false, mask: ['45', 0] } };
+    image = ['50', 0];
+  }
   const t = o.target ?? gen;
   if (t.width * t.height > gen.width * gen.height && o.upscaler) {
     g['12'] = { class_type: 'UpscaleModelLoader', inputs: { model_name: o.upscaler } };
@@ -685,7 +703,7 @@ export function comfyMaskedGraph(ckpt: string, mode: 'inpaint' | 'outpaint', nam
 
 /** Inpaint (mask) or outpaint (pad) an existing picture on ComfyUI. `r.target` is the delivered size. */
 export async function comfyMasked(url: string, mode: 'inpaint' | 'outpaint', src: { buf: Buffer; ext: string }, r: ImageRequest, denoise: number,
-  opts: { mask?: Buffer; pad?: Pad; checkpoint?: string; tune?: SamplerTune; baseOverride?: number; signal?: AbortSignal }): Promise<MediaResult> {
+  opts: { mask?: Buffer; pad?: Pad; checkpoint?: string; tune?: SamplerTune; baseOverride?: number; signal?: AbortSignal; seamFix?: boolean }): Promise<MediaResult> {
   const ckpts = await comfyCheckpoints(url);
   const ckpt = opts.checkpoint && ckpts.includes(opts.checkpoint) ? opts.checkpoint : ckpts[0];
   if (!ckpt) throw new Error('ComfyUI has no checkpoints.');
@@ -694,8 +712,8 @@ export async function comfyMasked(url: string, mode: 'inpaint' | 'outpaint', src
   const upscaler = pickUpscaler(await comfyUpscalers(url));
   const srcName = await comfyUpload(url, src.buf, src.ext, opts.signal);
   const maskName = mode === 'inpaint' && opts.mask ? await comfyUpload(url, opts.mask, 'png', opts.signal) : undefined;
-  const graph = comfyMaskedGraph(ckpt, mode, { src: srcName, mask: maskName }, r, denoise, gen, { tune: opts.tune, upscaler, target, pad: opts.pad });
+  const graph = comfyMaskedGraph(ckpt, mode, { src: srcName, mask: maskName }, r, denoise, gen, { tune: opts.tune, upscaler, target, pad: opts.pad, seamFix: opts.seamFix ?? process.env.SAMMI_SEAM_FIX !== '0' }); // SAMMI_SEAM_FIX=0: before/after measurement only
   const o = await comfyRun(url, graph, 'image', 15 * 60_000, opts.signal);
   const bigger = target.width * target.height > gen.width * gen.height;
-  return { ...o, engine: `ComfyUI ${mode} · ${ckpt.replace(/\.(safetensors|ckpt)$/i, '')}${mode === 'inpaint' ? ` · strength ${denoise.toFixed(2)}` : ''}`, width: target.width, height: target.height, method: bigger ? (upscaler ? 'ai-upscale' : 'resampled') : 'native', native: gen };
+  return { ...o, engine: `ComfyUI ${mode} · ${ckpt.replace(/\.(safetensors|ckpt)$/i, '')}${mode === 'inpaint' ? ` · strength ${denoise.toFixed(2)}` : opts.seamFix === false || (opts.seamFix == null && process.env.SAMMI_SEAM_FIX === '0') ? '' : ' · seam pass'}`, width: target.width, height: target.height, method: bigger ? (upscaler ? 'ai-upscale' : 'resampled') : 'native', native: gen };
 }
