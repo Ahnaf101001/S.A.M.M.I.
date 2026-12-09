@@ -35,10 +35,16 @@ export function createLlamaCppProvider(opt: LlamaCppOptions = {}): Provider {
     },
     async chat(o: ChatOptions): Promise<ChatResult> {
       guard();
-      return chatCompletions(base() + '/v1/chat/completions', { 'Content-Type': 'application/json' }, o, 'llama.cpp', {
-        fetchImpl: opt.fetch,
-        onHttpError: (status, text) => { if (o.tools?.length && status >= 400 && /tool|jinja/i.test(text)) throw new ToolsUnsupportedError(text); },
-      });
+      try {
+        return await chatCompletions(base() + '/v1/chat/completions', { 'Content-Type': 'application/json' }, o, 'llama.cpp', {
+          fetchImpl: opt.fetch,
+          onHttpError: (status, text) => { if (o.tools?.length && status >= 400 && /tool|jinja/i.test(text)) throw new ToolsUnsupportedError(text); },
+        });
+      } catch (e: any) {
+        if (o.signal?.aborted || e instanceof ToolsUnsupportedError) throw e;
+        if (/fetch failed|ECONNREFUSED|ECONNRESET/i.test(String(e?.message ?? e) + String(e?.cause?.code ?? ''))) throw new Error(`llama.cpp (llama-server) is not answering at ${base()}. Start it, or pick another provider in Settings.`);
+        throw e;
+      }
     },
   };
 }

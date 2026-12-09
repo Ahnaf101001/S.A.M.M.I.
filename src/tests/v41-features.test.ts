@@ -204,6 +204,8 @@ describe('Forge engine option', () => {
     const env = engineEnv(e, { PATH: 'C:\\Windows' });
     assert.ok(String(env.PATH).startsWith(path.join(root, 'system', 'git', 'bin')));
     assert.equal(env.COMMANDLINE_ARGS, forgeFlags('lowvram').join(' '));
+    // v4.6: the user's own %APPDATA%\Python site-packages must not shadow the engine's bundled torch
+    assert.equal(env.PYTHONNOUSERSITE, '1');
   });
   test('the user can put ComfyUI or Forge first', () => {
     const c = { kind: 'comfyui' } as EngineInstall, f = { kind: 'forge' } as EngineInstall;

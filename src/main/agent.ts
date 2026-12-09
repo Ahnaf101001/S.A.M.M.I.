@@ -404,7 +404,8 @@ ${prefs ? `KNOWN USER PREFERENCES (from memory vault):\n${prefs}\n` : ''}`;
         const answer = polish(res.content.trim()) || (lang === 'bn' ? 'হয়ে গেছে।' : 'Done.');
         if (!logId) logId = this.logEntry({ kind: 'assistant', text: answer, lang });
         this.updateLog(logId, { text: answer, durationMs: Date.now() - t0 });
-        const rest = spokeAny ? buffer : answer;
+        // a refusal replaces whatever partial text was streamed, so its notice is spoken in full
+        const rest = spokeAny && !res.refused ? buffer : answer;
         if (rest.trim()) this.say(rest, lang);
         this.commit(text, answer);
         return;

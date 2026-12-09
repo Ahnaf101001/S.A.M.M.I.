@@ -74,6 +74,12 @@ export interface PublicSettings {
   models: Record<ProviderId, string>;
   availableModels: Record<ProviderId, string[]>;
   hasKey: { gemini: boolean; openai: boolean; anthropic: boolean };
+  /** Masked form of each saved key ("sk-…wxyz"); the key itself never reaches the renderer. */
+  keyHints: { gemini: string; openai: string; anthropic: string };
+  /** Keys are stored encrypted with Windows DPAPI (false only outside Electron / developer .env setups). */
+  keysEncrypted: boolean;
+  /** Result of the last "Test" (a real authenticated model-list request), per provider. */
+  keyChecks: Partial<Record<'gemini' | 'openai' | 'anthropic', { status: 'valid' | 'invalid' | 'limited' | 'unreachable' | 'missing' | 'error'; httpStatus?: number; detail: string; checkedAt: number }>>;
   llamacppOnline?: boolean;
   llamacppUrl?: string;
   sttProvider: 'local' | 'openai' | 'gemini';
@@ -145,6 +151,8 @@ export interface SammiBridge {
   getSettings(): Promise<PublicSettings>;
   updateSettings(patch: Record<string, unknown>): Promise<PublicSettings>;
   setApiKey(provider: string, key: string): Promise<PublicSettings>;
+  deleteApiKey(provider: string): Promise<PublicSettings>;
+  checkApiKey(provider: 'gemini' | 'openai' | 'anthropic'): Promise<PublicSettings>;
   openMedia(file: string, reveal: boolean): Promise<void>;
   completeFirstRun(patch: Record<string, unknown>): Promise<PublicSettings>;
   regenerateRemoteKey(): Promise<PublicSettings>;
@@ -167,7 +175,7 @@ export interface SammiBridge {
   /** In-app reference picker: start folders, one folder's sub-folders and pictures (excluded folders never appear), and picking one picture. */
   refRoots(): Promise<{ label: string; path: string }[]>;
   imageRoute(q: { op: string; refs?: number; mask?: boolean; width?: number; height?: number; preferred?: string; cloudConsent?: boolean }): Promise<{ engine: string | null; reason: string; upscale: boolean; native: number; considered: { id: string; ok: boolean; why: string }[] }>;
-  imageConditioning(): Promise<{ reachable: boolean; refsSupported: boolean; missing: string[]; ipadapterModels: string[]; clipVisionModels: string[]; controlnetModels: string[]; manifest: { id: string; what: string; source: string; licence: string; approxSize: string; folder: string; needed: string }[]; vramNote: string; vramMB: number | null }>;
+  imageConditioning(): Promise<{ reachable: boolean; refsSupported: boolean; faceSupported?: boolean; poseSupported?: boolean; poseControlnet?: string; missing: string[]; missingPose?: string[]; ipadapterModels: string[]; clipVisionModels: string[]; controlnetModels: string[]; manifest: { id: string; what: string; source: string; licence: string; approxSize: string; folder: string; needed: string }[]; vramNote: string; vramMB: number | null }>;
   refAnalyze(id: string, roles: string[]): Promise<{ ok: boolean; text: string; model?: string }>;
   refBrowse(dir: string): Promise<{ ok: boolean; dir: string; parent: string | null; entries: { name: string; path: string; kind: 'dir' | 'image'; bytes?: number }[]; truncated: boolean; message?: string }>;
   refPick(file: string): Promise<{ ok: boolean; ref?: string; url?: string; label?: string; width?: number; height?: number; message: string; reason?: string }>;

@@ -344,6 +344,13 @@ const PROVIDER_LABEL: Record<string, string> = { ollama: 'Local', gemini: 'Gemin
 function setSeg(id: string, v: string) { document.querySelectorAll<HTMLButtonElement>(`#${id} button`).forEach((b) => b.classList.toggle('active', b.dataset.v === v)); }
 function val(id: string, v: string | number) { const el = $<HTMLInputElement>(id); if (document.activeElement !== el) el.value = String(v); }
 
+const KEY_STATUS_TEXT: Record<string, string> = { valid: '✓ key works', invalid: '✗ key rejected', limited: '⚠ key accepted, limited', unreachable: '⚠ could not reach the provider', missing: 'no key', error: '⚠ check failed' };
+/** Saved / masked / last real check — the key itself is never in the renderer. */
+function renderKeyRow(s: PublicSettings, p: 'gemini' | 'openai' | 'anthropic') {
+  $(`key-${p}-status`).textContent = s.hasKey[p] ? `✓ saved ${s.keyHints?.[p] ?? ''}` : '';
+  const c = s.keyChecks?.[p];
+  $(`key-${p}-check`).textContent = c && s.hasKey[p] ? `${KEY_STATUS_TEXT[c.status] ?? c.status} — ${c.detail} (${new Date(c.checkedAt).toLocaleTimeString()})` : (s.hasKey[p] ? 'Not tested yet.' : '');
+}
 function syncSettings() {
   if (!settings) return;
   const s = settings;
@@ -442,14 +449,14 @@ Speaking: ${speak}${s.ttsError && s.ttsEngine === 'system' ? ' — ' + s.ttsErro
   opt($('m-gemini'), s.availableModels.gemini.length ? s.availableModels.gemini : ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'], s.models.gemini);
   opt($('m-openai'), s.availableModels.openai.length ? s.availableModels.openai : ['gpt-4o-mini', 'gpt-4o', 'gpt-4.1-mini'], s.models.openai);
   opt($('m-anthropic'), s.availableModels.anthropic?.length ? s.availableModels.anthropic : ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'], s.models.anthropic);
-  $('key-anthropic-status').textContent = s.hasKey.anthropic ? '✓ saved' : '';
+  renderKeyRow(s, 'anthropic');
   $('llamacpp-status').textContent = s.llamacppOnline ? `● online · ${s.models.llamacpp || 'model loaded'}` : '● not running';
   $('llamacpp-status').style.color = s.llamacppOnline ? '#6ee7b7' : '#94a3b8';
   if (document.activeElement !== $('set-llamacpp-url')) $<HTMLInputElement>('set-llamacpp-url').value = s.llamacppUrl ?? '';
   $('ollama-status').textContent = s.ollamaOnline ? `● online · ${s.availableModels.ollama.length} models` : '● offline';
   $('ollama-status').style.color = s.ollamaOnline ? '#6ee7b7' : '#fb7185';
-  $('key-gemini-status').textContent = s.hasKey.gemini ? '✓ saved' : '';
-  $('key-openai-status').textContent = s.hasKey.openai ? '✓ saved' : '';
+  renderKeyRow(s, 'gemini');
+  renderKeyRow(s, 'openai');
   $<HTMLSelectElement>('set-stt').value = s.sttProvider;
   $<HTMLSelectElement>('set-tts').value = s.ttsProvider;
   $<HTMLSelectElement>('set-lang').value = s.language;
@@ -609,7 +616,21 @@ document.querySelectorAll<HTMLButtonElement>('.save-key').forEach((b) => b.addEv
   const p = b.dataset.key as 'gemini' | 'openai' | 'anthropic';
   const inp = $<HTMLInputElement>(`key-${p}`);
   if (!inp.value.trim()) return;
-  settings = await bridge.setApiKey(p, inp.value.trim()); inp.value = ''; syncSettings(); toast(`${p} key saved to .env`);
+  settings = await bridge.setApiKey(p, inp.value.trim()); inp.value = ''; syncSettings(); toast(`${p} key saved${settings.keysEncrypted ? ' (encrypted for your Windows account)' : ' to .env'} — press Test to check it`);
+}));
+document.querySelectorAll<HTMLButtonElement>('.test-key').forEach((b) => b.addEventListener('click', async (e) => {
+  e.preventDefault();
+  const p = b.dataset.key as 'gemini' | 'openai' | 'anthropic';
+  if (!settings?.hasKey[p]) { toast(`No ${p} key saved yet.`); return; }
+  $(`key-${p}-check`).textContent = 'Checking with the provider…';
+  settings = await bridge.checkApiKey(p); syncSettings();
+}));
+document.querySelectorAll<HTMLButtonElement>('.del-key').forEach((b) => b.addEventListener('click', async (e) => {
+  e.preventDefault();
+  const p = b.dataset.key as 'gemini' | 'openai' | 'anthropic';
+  if (!settings?.hasKey[p]) return;
+  if (!confirm(`Delete the saved ${p} key from this PC?`)) return;
+  settings = await bridge.deleteApiKey(p); syncSettings(); toast(`${p} key deleted`);
 }));
 $<HTMLInputElement>('set-llamacpp-url').addEventListener('change', async (e) => { await applySettings({ llamacppUrl: (e.target as HTMLInputElement).value.trim() || 'http://127.0.0.1:8080' }); settings = await bridge.refreshModels(); syncSettings(); });
 $('btn-refresh-models').addEventListener('click', async (e) => { e.preventDefault(); settings = await bridge.refreshModels(); syncSettings(); toast('Models re-detected'); });
@@ -719,7 +740,7 @@ bridge.onEvent((ev: HudEvent) => {
     }
     case 'toast': toast(String(ev.payload)); break;
     case 'memory': renderMemory(ev.payload); break;
-    case 'studio': studio.status(String((ev.payload as any)?.status ?? '')); break;
+    case 'studio': { const sp = ev.payload as any; if (sp?.progress) studio.progress(sp.progress); else studio.status(String(sp?.status ?? '')); break; }
     case 'visibility': core.setVisible(!!ev.payload); break;
     case 'listen': if (mic.pttHeld || recordingNow) pttUp(); else { pttDown().then(() => { mic.pttHeld = false; }); } break; // global hotkey: auto-stop on silence
     case 'camera-request': (camStream ? Promise.resolve() : startCamera()).then(() => setTimeout(() => { sendFrame(); if (!settings?.cameraVision) setTimeout(stopCamera, 4000); }, 700)).catch(() => toast('Camera unavailable')); break;

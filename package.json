@@ -1,7 +1,7 @@
 {
   "name": "sammi",
   "productName": "S.A.M.M.I.",
-  "version": "1.0.0",
+  "version": "4.6.0",
   "description": "S.A.M.M.I. - Smart Autonomous Multimodal Machine Intelligence. Local-first Windows desktop AI assistant.",
   "main": "dist/main/main.js",
   "private": true,
@@ -32,9 +32,9 @@
   "devDependencies": {
     "@types/node": "^22.10.0",
     "@types/qrcode": "^1.5.6",
-    "electron": "^33.2.1",
-    "electron-builder": "^25.1.8",
-    "esbuild": "^0.24.0",
+    "electron": "^45.6.1",
+    "electron-builder": "^26.18.0",
+    "esbuild": "^0.28.2",
     "marked": "^15.0.4",
     "tailwindcss": "^3.4.17",
     "typescript": "^5.7.2"
@@ -120,5 +120,10 @@
       "runAfterFinish": true,
       "license": "build/license.txt"
     }
+  },
+  "overrides": {
+    "tar": "^8.1.5",
+    "minimatch@>=7 <11.0.8": "^11.0.12",
+    "glob@>=9 <=14.0.5": "^14.0.6"
   }
 }

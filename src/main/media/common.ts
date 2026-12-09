@@ -1,5 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type { MediaItem } from '../../shared/types';
 import { paths, ensureDir } from '../paths';
 import { ratioOf } from './quality';
@@ -122,6 +123,17 @@ export const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>((re
 });
 
 /** Poll `fn` until it returns a value (not undefined), with timeout. */
+/**
+ * Progress of a running local job. step/steps/percent come from the engine itself (ComfyUI's WebSocket "progress"
+ * messages, A1111/Forge /sdapi/v1/progress); when the engine reports nothing, only the elapsed time is known.
+ */
+export interface JobProgress { engine: string; elapsedS: number; step?: number; steps?: number; percent?: number; etaS?: number }
+const progressScope = new AsyncLocalStorage<(p: JobProgress) => void>();
+/** Run a job with a progress listener; engine code reports to it through reportProgress without extra parameters. */
+export function withProgress<T>(sink: (p: JobProgress) => void, fn: () => Promise<T>): Promise<T> { return progressScope.run(sink, fn); }
+export function reportProgress(p: JobProgress) { try { progressScope.getStore()?.(p); } catch { /* a listener error never breaks a job */ } }
+export function hasProgressListener() { return !!progressScope.getStore(); }
+
 export async function poll<T>(fn: () => Promise<T | undefined>, opts: { everyMs: number; timeoutMs: number; signal?: AbortSignal; onTick?: (elapsedS: number) => void }): Promise<T> {
   const t0 = Date.now();
   for (;;) {

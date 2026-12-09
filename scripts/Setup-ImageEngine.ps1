@@ -135,6 +135,8 @@ $forgeAsset = 'webui_forge_cu121_torch231.7z'
 $forgeSize = [int64]1870203670     # official release asset size (GitHub release "latest", Feb 2024) - used if the API is unreachable
 if ($Engine -eq 'forge') {
   $root = Join-Path $InstallDir ($forgeAsset -replace '\.7z$', '')
+  # the one-click archive has no top-level folder: system\, webui\ and run.bat land directly in the install folder
+  if (Test-Path (Join-Path $InstallDir 'webui\launch.py')) { $root = $InstallDir }
   $cal = [ordered]@{
     kind = 'forge'; version = 1; profile = $prof; gpu = $gpuName; vendor = $vendor; vramMB = $vramMB; ramGB = $ramGB
     root = $root; python = (Join-Path $root 'system\python\python.exe'); main = (Join-Path $root 'webui\launch.py'); cwd = (Join-Path $root 'webui')
@@ -194,6 +196,12 @@ if ($Engine -eq 'forge' -and -not $haveEngine) {
     Done 6
   }
 }
+# The same checkpoint in a sibling ComfyUI install (Forge goes in <InstallDir>\Forge next to it) is hard-linked, not downloaded.
+$siblingCkpt = @(
+  (Join-Path $InstallDir "ComfyUI_windows_portable\ComfyUI\models\checkpoints\$ckpt"),
+  (Join-Path (Split-Path $InstallDir -Parent) "ComfyUI_windows_portable\ComfyUI\models\checkpoints\$ckpt")
+) | Where-Object { (Test-Path $_) -and ((Get-Item $_).Length -gt 1GB) } | Select-Object -First 1
+if ($siblingCkpt -and $Engine -eq 'forge') { $ckptGB = 0 }
 # large downloads only with consent
 $engineDlGB = $(if ($haveEngine) { 0 } elseif ($Engine -eq 'forge') { [math]::Round($forgeSize / 1GB, 1) } else { 2.0 })
 $dlGB = $engineDlGB + $ckptGB + 0.07
@@ -233,7 +241,12 @@ function Test-Sha($file, $want, $label) {
   Ok "$label checksum verified"
 }
 
-if ($haveEngine) { Ok ("{0} already installed in {1}" -f $(if ($Engine -eq 'forge') { 'Forge' } else { 'ComfyUI' }), $root) }
+if ($haveEngine) {
+  Ok ("{0} already installed in {1}" -f $(if ($Engine -eq 'forge') { 'Forge' } else { 'ComfyUI' }), $root)
+  # keep the package checksum recorded by the first install (the archive itself is deleted after extraction)
+  $oldManifest = Join-Path $InstallDir 'sammi-engine.json'
+  if (Test-Path $oldManifest) { try { $old = Get-Content $oldManifest -Raw | ConvertFrom-Json; if ($old.packageSha256) { $cal.packageSha256 = $old.packageSha256 } } catch { } }
+}
 elseif ($Engine -eq 'forge') {
   Step ("Downloading Forge ({0}, ~{1} GB)" -f $forgeAsset, [math]::Round($forgeSize / 1GB, 1))
   $url = $(if ($forgeMeta) { $forgeMeta.browser_download_url } else { "https://github.com/lllyasviel/stable-diffusion-webui-forge/releases/download/latest/$forgeAsset" })
@@ -248,7 +261,7 @@ elseif ($Engine -eq 'forge') {
   Step 'Extracting (this takes a few minutes)'
   Expand-7z $archive $InstallDir
   if (-not (Test-Path $cal.main)) {
-    $found = Get-ChildItem $InstallDir -Directory | Where-Object { Test-Path (Join-Path $_.FullName 'webui\launch.py') } | Select-Object -First 1
+    $found = @(Get-Item $InstallDir) + @(Get-ChildItem $InstallDir -Directory) | Where-Object { Test-Path (Join-Path $_.FullName 'webui\launch.py') } | Select-Object -First 1
     if ($found) { $root = $found.FullName; $cal.root = $root; $cal.python = Join-Path $root 'system\python\python.exe'; $cal.main = Join-Path $root 'webui\launch.py'; $cal.cwd = Join-Path $root 'webui' }
     else { throw 'Forge webui\launch.py not found after extraction' }
   }
@@ -284,6 +297,15 @@ else {
 $ckptDir = $(if ($Engine -eq 'forge') { Join-Path $root 'webui\models\Stable-diffusion' } else { Join-Path $root 'ComfyUI\models\checkpoints' })
 New-Item -ItemType Directory -Force -Path $ckptDir | Out-Null
 $ckptPath = Join-Path $ckptDir $ckpt
+# Reuse the same checkpoint from a sibling engine (e.g. Forge next to ComfyUI): an NTFS hard link costs no disk space.
+# The SHA-256 check below still runs on the linked file.
+if (-not (Test-Path $ckptPath)) {
+  $sibling = $siblingCkpt
+  if ($sibling -and $sibling -ne $ckptPath) {
+    try { New-Item -ItemType HardLink -Path $ckptPath -Target $sibling -ErrorAction Stop | Out-Null; Ok "Reusing $ckpt from $sibling (hard link, no extra download)" }
+    catch { Warn "Could not link the existing checkpoint ($($_.Exception.Message)); it will be downloaded." }
+  }
+}
 if ((Test-Path $ckptPath) -and ((Get-Item $ckptPath).Length -gt 1GB)) { Ok "Checkpoint already present: $ckpt" }
 else {
   Step "Downloading checkpoint $ckpt (~$ckptGB GB)"
@@ -327,7 +349,10 @@ if (-not $SkipVerify -and $Engine -eq 'forge') {
   $log = Join-Path $InstallDir 'verify.log'
   $env:PATH = (@((Join-Path $cal.root 'system\git\bin'), (Join-Path $cal.root 'system\python'), (Join-Path $cal.root 'system\python\Scripts')) -join ';') + ';' + $env:PATH
   $env:COMMANDLINE_ARGS = ($cal.args -join ' ')
-  $p = Start-Process -FilePath $cal.python -ArgumentList (@("`"$($cal.main)`"") + $cal.args) -WorkingDirectory $cal.cwd -WindowStyle Hidden -PassThru -RedirectStandardError $log
+  # Ignore %APPDATA%\Python user site-packages: a torch installed there would shadow Forge's bundled CUDA torch.
+  $env:PYTHONNOUSERSITE = '1'
+  # Flags go through COMMANDLINE_ARGS only (launch_utils appends it to sys.argv; both would duplicate every flag)
+  $p = Start-Process -FilePath $cal.python -ArgumentList @("`"$($cal.main)`"") -WorkingDirectory $cal.cwd -WindowStyle Hidden -PassThru -RedirectStandardError $log
   $okUp = $false
   for ($i = 0; $i -lt 600; $i++) {
     Start-Sleep 2

@@ -10,8 +10,13 @@ export const ANTHROPIC_KNOWN_MODELS = ['claude-opus-5-5', 'claude-sonnet-5-5', '
 
 /** Models that accept output_config.effort. Older ones (e.g. Haiku 4.5) reject it. */
 export function supportsEffort(model: string) { return /^claude-(opus-(4-[5-9]|5)|sonnet-(4-6|5)|haiku-5|fable|mythos)/.test(model); }
-/** Models where the server-side refusal fallback ('default' routing) is offered. */
-export function supportsFallbacks(model: string) { return /^claude-(opus-5|sonnet-5-5|fable-5-[12]|mythos-5-[12])/.test(model); }
+/**
+ * Models for which Anthropic documents the server-side refusal fallback in its "default" form
+ * (claude-opus-5-5, claude-opus-5, claude-sonnet-5-5, claude-fable-5-1, claude-fable-5-2). The fallback is another
+ * Anthropic model under the same usage policies, chosen by Anthropic per refusal category; it can refuse too, and a
+ * final stop_reason "refusal" is shown to the user as a refusal. Nothing on S.A.M.M.I.'s side retries a refusal.
+ */
+export function supportsFallbacks(model: string) { return /^claude-(opus-5(-5)?|sonnet-5-5|fable-5-[12])$/.test(model); }
 
 const IMG_MIME = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
 
@@ -108,8 +113,10 @@ export function createAnthropicProvider(opt: AnthropicProviderOptions = {}): Pro
       }
       const text = final.content.filter((b): b is Anthropic.Beta.BetaTextBlock => b.type === 'text').map((b) => b.text).join('');
       if (final.stop_reason === 'refusal') {
+        // Branch on stop_reason only. A mid-stream refusal can leave partial text: it is discarded, never shown as an
+        // answer, and no tool call from that turn is run. Not retried here (the server-side fallback, if any, already ran).
         const why = (final as any).stop_details?.category ? ` (${(final as any).stop_details.category})` : '';
-        return { content: text || `Claude declined this request${why}.`, toolCalls: [] };
+        return { content: `Claude declined this request${why}.`, toolCalls: [], refused: true };
       }
       const uses = final.content.filter((b): b is Anthropic.Beta.BetaToolUseBlock => b.type === 'tool_use');
       // A tool input cut off by max_tokens may still parse — never run it.

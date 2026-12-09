@@ -21,7 +21,8 @@ export interface ChatOptions {
   temperature?: number;
 }
 
-export interface ChatResult { content: string; toolCalls: ToolCall[]; raw?: unknown }
+/** refused: the provider declined (e.g. Anthropic stop_reason "refusal"); content is then a notice, not an answer. */
+export interface ChatResult { content: string; toolCalls: ToolCall[]; raw?: unknown; refused?: boolean }
 
 export interface Provider {
   id: 'ollama' | 'gemini' | 'openai' | 'anthropic' | 'llamacpp';

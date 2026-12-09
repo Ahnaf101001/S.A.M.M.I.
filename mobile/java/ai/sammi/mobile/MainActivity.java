@@ -81,7 +81,8 @@ public class MainActivity extends Activity {
         s.setJavaScriptEnabled(true);
         s.setDomStorageEnabled(true);
         s.setMediaPlaybackRequiresUserGesture(false);
-        s.setAllowFileAccess(true);
+        // v4.6: no general file:// access; the bundled UI under file:///android_asset is always reachable regardless
+        s.setAllowFileAccess(false);
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
         web.addJavascriptInterface(new Bridge(), "Native");
         web.setWebChromeClient(new WebChromeClient());
@@ -89,7 +90,8 @@ public class MainActivity extends Activity {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {
                 Uri u = req.getUrl();
-                if ("file".equals(u.getScheme())) return false;
+                // only the app's own bundled pages may load inside the WebView (it holds the Native bridge)
+                if ("file".equals(u.getScheme())) return !(u.getPath() != null && u.getPath().startsWith("/android_asset/www/"));
                 if ("sammi".equals(u.getScheme())) { deliverLink(u.toString()); return true; }
                 openExternal(u.toString());
                 return true;
@@ -131,8 +133,16 @@ public class MainActivity extends Activity {
         runOnUiThread(() -> { if (web != null) web.evaluateJavascript(code, null); });
     }
 
+    /** Hand a web link to the browser. Only http(s) and mailto: no intent:, file:, content: or other app schemes. */
     private void openExternal(String url) {
-        try { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url))); } catch (Exception ignored) { }
+        try {
+            Uri u = Uri.parse(url);
+            String sc = u.getScheme() == null ? "" : u.getScheme().toLowerCase(Locale.ROOT);
+            if (!sc.equals("http") && !sc.equals("https") && !sc.equals("mailto")) return;
+            Intent i = new Intent(Intent.ACTION_VIEW, u);
+            i.addCategory(Intent.CATEGORY_BROWSABLE);
+            startActivity(i);
+        } catch (Exception ignored) { }
     }
 
     private float prefFloat(String key, float def) {

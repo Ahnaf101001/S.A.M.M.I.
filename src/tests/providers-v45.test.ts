@@ -123,6 +123,16 @@ describe('Anthropic provider (mocked fetch, official SDK)', () => {
     assert.equal(supportsEffort('claude-haiku-4-5'), false);
     assert.equal(supportsEffort('claude-sonnet-5-5'), true);
     assert.equal(supportsFallbacks('claude-haiku-5-5'), false);
+    // v4.6: only the models Anthropic documents the "default" fallback form for
+    for (const m of ['claude-opus-5-5', 'claude-opus-5', 'claude-sonnet-5-5', 'claude-fable-5-1', 'claude-fable-5-2']) assert.equal(supportsFallbacks(m), true, m);
+    for (const m of ['claude-mythos-5-2', 'claude-sonnet-5', 'claude-opus-4-8', 'claude-opus-5-5-fast']) assert.equal(supportsFallbacks(m), false, m);
+  });
+  test('v4.6: a mid-stream refusal discards the partial text and its tool calls', async () => {
+    const { f } = recorder(() => claudeStream([{ type: 'text', text: 'Sure, step one is' }, { type: 'tool_use', id: 't', name: 'run_shell', input: { command: 'dir' } }], 'refusal'));
+    const r = await createAnthropicProvider({ apiKey: () => 'k', fetch: f, maxRetries: 0 }).chat({ model: 'claude-opus-5-5', messages: [{ role: 'user', content: 'x' }] });
+    assert.deepEqual(r.toolCalls, []);
+    assert.doesNotMatch(r.content, /step one/);
+    assert.match(r.content, /declined/);
   });
 });
 

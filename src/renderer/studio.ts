@@ -260,6 +260,7 @@ export function initStudio(d: Deps) {
     el.innerHTML = `<div class="${c.refsSupported ? 'text-emerald-300' : 'text-amber-200'}">${c.refsSupported ? 'Local reference pictures are ready.' : 'Local reference pictures are not available yet.'}</div>`
       + (have.length ? `<div>Installed: ${d.esc(have.join(' · '))}</div>` : '')
       + (c.missing.length ? `<div>Missing: ${d.esc(c.missing.join('; '))}</div>` : '')
+      + (c.refsSupported ? `<div>Face role: ${c.faceSupported ? 'IP-Adapter Plus Face' : 'general IP-Adapter Plus (Plus Face not installed)'} · Pose role: ${c.poseSupported ? d.esc(`OpenPose ControlNet (${c.poseControlnet})`) : 'not available — ' + d.esc((c.missingPose ?? []).join('; '))}</div>` : '')
       + (c.refsSupported ? '' : `<div class="mt-1 text-slate-300">What would be installed (nothing is downloaded unless you say so):</div><ul class="list-disc pl-4">${c.manifest.map((m) => `<li>${d.esc(m.what)} — ${d.esc(m.approxSize)}, ${d.esc(m.licence)}, into ${d.esc(m.folder)}<br><span class="text-slate-500">${d.esc(m.source)}</span></li>`).join('')}</ul><div class="mt-1 text-slate-500">${d.esc(c.vramNote)}</div><div class="mt-1 text-slate-300">To install them, ask Sammy (“install the IP-Adapter models”) and approve the download, or place the files in those folders yourself.</div>`);
     void updateRoute();
   }
@@ -316,6 +317,20 @@ export function initStudio(d: Deps) {
     busy = b;
     ($<HTMLButtonElement>('st-go')).disabled = b;
     $('st-cancel').classList.toggle('hidden', !b);
+    if (!b) { $('st-progress').classList.add('hidden'); $('st-progress-bar').style.width = '0'; $('st-progress-text').textContent = ''; }
+  }
+  /** Engine progress: a bar when the engine reports steps, otherwise elapsed time only (no invented percentage). */
+  function progress(p: { engine?: string; elapsedS?: number; step?: number; steps?: number; percent?: number; etaS?: number }) {
+    if (!busy || !p) return;
+    $('st-progress').classList.remove('hidden');
+    const pct = Number.isFinite(p.percent) ? Math.max(0, Math.min(100, Number(p.percent))) : null;
+    $('st-progress-bar').style.width = pct == null ? '0' : pct + '%';
+    const parts = [p.engine ?? 'Engine'];
+    if (p.step != null && p.steps) parts.push(`step ${p.step}/${p.steps}`);
+    if (pct != null) parts.push(`${pct} %`);
+    parts.push(`${p.elapsedS ?? 0} s`);
+    if (p.etaS) parts.push(`about ${p.etaS} s left`);
+    $('st-progress-text').textContent = parts.join(' · ');
   }
 
   async function go() {
@@ -395,6 +410,7 @@ export function initStudio(d: Deps) {
     open, close, isOpen,
     refresh: engineLine,
     /** progress lines from the main process */
-    status: (t: string) => { if (busy) $('st-status').textContent = t; },
+    status: (t: string) => { if (busy && t) $('st-status').textContent = t; },
+    progress,
   };
 }

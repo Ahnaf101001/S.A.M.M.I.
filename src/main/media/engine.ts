@@ -125,7 +125,9 @@ export function preferKind(list: EngineInstall[], pref: 'auto' | 'comfyui' | 'a1
 
 /** Environment for the engine process. Forge's one-click package ships its own git + Python (environment.bat adds them to PATH). */
 export function engineEnv(e: EngineInstall, base: NodeJS.ProcessEnv = process.env, has: (p: string) => boolean = exists): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...base, PYTHONUNBUFFERED: '1', COMMANDLINE_ARGS: e.kind === 'comfyui' ? base.COMMANDLINE_ARGS : e.args.join(' ') };
+  // PYTHONNOUSERSITE: packages in the user's own site-packages (%APPDATA%\Python\PythonXY) must not shadow the engine's
+  // bundled ones. A CPU-only torch there made Forge's CUDA check fail on this PC (ComfyUI is started with -s already).
+  const env: NodeJS.ProcessEnv = { ...base, PYTHONUNBUFFERED: '1', PYTHONNOUSERSITE: '1', COMMANDLINE_ARGS: e.kind === 'comfyui' ? base.COMMANDLINE_ARGS : e.args.join(' ') };
   if (e.kind !== 'comfyui') {
     const extra = [path.join(e.root, 'system', 'git', 'bin'), path.join(e.root, 'system', 'python'), path.join(e.root, 'system', 'python', 'Scripts')].filter(has);
     if (extra.length) {
@@ -192,12 +194,17 @@ export class ImageEngineManager {
           const logFile = path.join(ensureDir(paths.logs), 'image-engine.log');
           const out = fs.openSync(logFile, 'a');
           const flags = [...e.args, ...this.extraArgs(e)];
-          const args = e.kind === 'comfyui' ? ['-s', e.main, ...flags] : [e.main, ...flags];
+          // Forge/A1111 read their flags from COMMANDLINE_ARGS (launch_utils appends it to sys.argv); passing them on the
+          // command line as well would give every flag twice.
+          const args = e.kind === 'comfyui' ? ['-s', e.main, ...flags] : [e.main];
           note(`🎨 Warming up the local image engine (${e.kind === 'comfyui' ? 'ComfyUI' : e.kind === 'forge' ? 'Forge' : 'Automatic1111'}) — first start takes a minute…`);
           this.log(`image engine: starting ${e.python} ${args.join(' ')}`);
           const env = engineEnv({ ...e, args: flags });
-          this.child = spawn(e.python, args, { cwd: e.cwd, windowsHide: true, stdio: ['ignore', out, out], env });
-          this.child.on('exit', (code) => { this.log(`image engine exited (${code})`); this.child = null; try { fs.closeSync(out); } catch { /* ignore */ } });
+          const child = spawn(e.python, args, { cwd: e.cwd, windowsHide: true, stdio: ['ignore', out, out], env });
+          this.child = child;
+          // Only this process's own exit may clear this.child: a stopped engine can take seconds to exit (ComfyUI frees
+          // ~6 GB of pinned memory first), and its late exit event must not mark a newly started engine as crashed.
+          child.on('exit', (code) => { this.log(`image engine exited (${code}) · ${e.kind} pid ${child.pid}`); if (this.child === child) this.child = null; try { fs.closeSync(out); } catch { /* ignore */ } });
         }
         const t0 = Date.now();
         while (Date.now() - t0 < timeoutMs) {
@@ -241,6 +248,7 @@ export class ImageEngineManager {
     if (this.stopTimer) clearTimeout(this.stopTimer);
     const pid = this.child?.pid;
     this.child = null;
+    this.active = null; // the next job picks the engine again (the user may have switched ComfyUI ↔ Forge)
     if (pid) { try { require('child_process').execFileSync('taskkill', ['/T', '/F', '/PID', String(pid)], { windowsHide: true, stdio: 'ignore', timeout: 5000 }); } catch { /* already gone */ } }
   }
 }

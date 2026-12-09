@@ -150,19 +150,37 @@ describe('canonical paths: short names, links, never touching the excluded folde
     } finally { setExcludedPaths(loadSettings().privacy.excludedPaths); fs.rmSync(root, { recursive: true, force: true }); }
   });
 
-  test('a real 8.3 short name elsewhere is expanded to its long name', (t) => {
+  // v4.6: this test used to skip on volumes without 8.3 names (H: and the temp drive here). It now always runs: with a real
+  // short name when the volume makes one, otherwise on a simulated short-name volume — the two filesystem calls canonicalize
+  // makes for a short component (lstatSync, realpathSync.native) answer for the short alias exactly as Windows would.
+  // 8.3 generation on the drives is never changed.
+  test('an 8.3 short name elsewhere is expanded to its long name (real volume or simulated short-name volume)', (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sammi-sn2-'));
     const long = path.join(root, 'Another Long Folder Name');
     fs.mkdirSync(long); fs.writeFileSync(path.join(long, 'f.txt'), 'x');
-    const short = shortOf(path.join(long, 'f.txt'));
+    const realShort = shortOf(path.join(long, 'f.txt'));
+    const simulated = !realShort || !/~\d/.test(realShort);
+    const shortDir = path.join(root, 'ANOTHE~1');
+    const short = simulated ? path.join(shortDir, 'f.txt') : realShort!;
+    t.diagnostic(simulated ? '8.3 names are not generated on this volume: simulated short-name volume' : 'real 8.3 short name: ' + short);
+    const saved = { lstat: nodeFs.lstatSync, real: nodeFs.realpathSync.native };
+    const isAlias = (p: any) => normalizeForCompare(String(p)) === normalizeForCompare(shortDir);
+    if (simulated) {
+      nodeFs.lstatSync = (p: any, ...r: any[]) => saved.lstat(isAlias(p) ? long : p, ...r);
+      nodeFs.realpathSync.native = (p: any, ...r: any[]) => (isAlias(p) ? long : saved.real(p, ...r));
+    }
     try {
-      if (!short || !/~\d/.test(short)) { t.skip('8.3 names are not generated on this volume'); return; }
       const c = canonicalize(short);
       assert.equal(c.excluded, false);
       assert.equal(c.path, normalizeForCompare(path.join(long, 'f.txt')));
       setExcludedPaths([long]);
       assert.equal(isExcludedReal(short), true, 'the short name of an excluded folder\'s file is caught when its parent is not an ancestor');
-    } finally { setExcludedPaths(loadSettings().privacy.excludedPaths); fs.rmSync(root, { recursive: true, force: true }); }
+      // refused as a short name in an excluded folder's parent, before the alias is looked up at all
+      assert.equal(canonicalize(short).reason, 'short-name');
+    } finally {
+      nodeFs.lstatSync = saved.lstat; nodeFs.realpathSync.native = saved.real;
+      setExcludedPaths(loadSettings().privacy.excludedPaths); fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 
   test('a junction into an excluded folder is followed by reading the link, never by opening the target', (t) => {

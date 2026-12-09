@@ -7,7 +7,7 @@ import * as path from 'path';
 import * as http from 'http';
 import * as crypto from 'crypto';
 import type { HudEvent, PublicSettings, ProviderId, MediaItem } from '../shared/types';
-import { paths, ensureDir, PACKAGED } from './paths';
+import { paths, ensureDir, PACKAGED, DATA } from './paths';
 import { loadSettings, updateSettings, setEnvKey, getKey, Settings, MEDIA_KEYS, KeyName, migrateEnvKeys, keysEncrypted } from './config';
 import { PERF, ollamaPolicy, shouldUnload } from './thermal';
 import { resolveProvider, checkInternet, Availability } from './modes';
@@ -39,12 +39,15 @@ import { mentionsName, wakeAck, addressTerms } from './persona';
 import { runPS, runPSJson, psq, haltProcesses } from './ps';
 import { setExcludedPaths } from './exclusion';
 import { imageDims, type Quality } from './media/quality';
-import type { Aspect } from './media/common';
+import type { Aspect, JobProgress } from './media/common';
+import { withProgress } from './media/common';
 import { runCaptureDemo } from './capture';
+import { analyzeReferenceImage } from './media/analyze';
+import { checkKey, maskKey, CRED_PROVIDERS, type KeyCheck, type CredProvider } from './credentials';
 import { configureMemDiag, diagnoseMemory, toastText, ramStats, latestReport, type MemReport } from './memdiag';
 
 const log = createLogger('main');
-const VERSION = '1.0.0';
+const VERSION = '4.6.0';
 const CAPTURE_MODE = process.argv.includes('--capture-screenshots');
 const START_HIDDEN = process.argv.includes('--hidden');
 const SHUTDOWN_CMD = process.argv.includes('--shutdown'); // "Stop S.A.M.M.I." shortcut of the installed app
@@ -198,8 +201,11 @@ async function applyRemote() {
     catch (e: any) { tlsError = String(e?.message ?? e); log.error('companion TLS unavailable — falling back to plain HTTP: ' + tlsError); emit({ type: 'toast', payload: 'Phone link encryption is unavailable (' + tlsError.slice(0, 80) + ') — using the unencrypted connection.' }); }
   }
   try {
-    const port = await remote.start(r.port, '0.0.0.0', tls);
-    log.info(`companion API listening on 0.0.0.0:${port}${remote.encrypted ? ` (HTTPS on ${remote.tlsPort}, certificate ${shortFingerprint(remote.fingerprint)})` : ' (plain HTTP)'}`);
+    // SAMMI_REMOTE_HOST=127.0.0.1 keeps the phone API on this PC only (for a tunnel such as Tailscale / Cloudflare, or
+    // an emulator through adb reverse). Only loopback is accepted as an override; anything else means all interfaces.
+    const host = process.env.SAMMI_REMOTE_HOST === '127.0.0.1' ? '127.0.0.1' : '0.0.0.0';
+    const port = await remote.start(r.port, host, tls);
+    log.info(`companion API listening on ${host}:${port}${remote.encrypted ? ` (HTTPS on ${remote.tlsPort}, certificate ${shortFingerprint(remote.fingerprint)})` : ' (plain HTTP)'}`);
     refreshPairing(true).catch(() => {});
     const addrs = lanAddresses().map((a) => remote.encrypted ? `https://${a}:${remote.tlsPort}` : `http://${a}:${port}`).join('  ');
     agent.logEntry({ kind: 'system', text: `📱 Companion access on: ${addrs || 'port ' + port}${remote.encrypted ? ` · encrypted (certificate ${shortFingerprint(remote.fingerprint)})` : ' · NOT encrypted'}` });
@@ -293,7 +299,9 @@ async function refreshModels() {
   internet = loadSettings().networkMode === 'offline' ? false : await checkInternet();
   localStatus().then((m) => { mediaStatus = m; }).catch(() => {});
   llamacppOnline = await llamacpp.available();
-  const [o, g, oa, an, lc] = await Promise.all([ollama.listModels(), gemini.listModels(), openai.listModels(), internet ? anthropic.listModels() : Promise.resolve([] as string[]), llamacppOnline ? llamacpp.listModels() : Promise.resolve([] as string[])]);
+  // Offline mode (internet === false) contacts no cloud service, not even to list models with a saved key.
+  const cloud = (f: () => Promise<string[]>) => (internet ? f() : Promise.resolve([] as string[]));
+  const [o, g, oa, an, lc] = await Promise.all([ollama.listModels(), cloud(() => gemini.listModels()), cloud(() => openai.listModels()), cloud(() => anthropic.listModels()), llamacppOnline ? llamacpp.listModels() : Promise.resolve([] as string[])]);
   modelCache.ollama = o; modelCache.gemini = g; modelCache.openai = oa; modelCache.anthropic = an; modelCache.llamacpp = lc;
   // llama-server serves one model; use whatever it reports.
   if (lc.length && !lc.includes(loadSettings().models.llamacpp)) updateSettings({ models: { ...loadSettings().models, llamacpp: lc[0] } });
@@ -322,6 +330,8 @@ function publicSettings(): PublicSettings {
   return {
     provider: s.provider, models: s.models, availableModels: modelCache,
     hasKey: { gemini: !!getKey('GEMINI_API_KEY'), openai: !!getKey('OPENAI_API_KEY'), anthropic: !!getKey('ANTHROPIC_API_KEY') },
+    keyHints: { gemini: maskKey(getKey('GEMINI_API_KEY')), openai: maskKey(getKey('OPENAI_API_KEY')), anthropic: maskKey(getKey('ANTHROPIC_API_KEY')) },
+    keyChecks: { ...keyChecks }, keysEncrypted: keysEncrypted(),
     llamacppOnline, llamacppUrl: s.llamacppUrl,
     sttProvider: s.sttProvider, ttsProvider: s.ttsProvider, ttsVoice: s.ttsVoice, voice: s.voice,
     ttsStatus: { kokoro: tts.kokoroStatus(), openai: !!getKey('OPENAI_API_KEY'), elevenlabs: !!getKey('ELEVENLABS_API_KEY'), order: tts.order('en') }, wakeWord: s.wakeWord, pushToTalk: s.pushToTalk,
@@ -364,7 +374,12 @@ function createWindow() {
   // Pause the neural-core animation whenever nobody can see it (hidden, minimised).
   const vis = (v: boolean) => () => emit({ type: 'visibility', payload: v });
   win.on('hide', vis(false)); win.on('minimize', vis(false)); win.on('show', vis(true)); win.on('restore', vis(true));
-  win.webContents.on('console-message', (_e, level, message, line, source) => { if (level >= 2) log.warn(`renderer ${level === 3 ? 'error' : 'warn'}: ${message} (${path.basename(source)}:${line})`); });
+  // Electron 35+: the details are on the event object (level is 'info' | 'warning' | 'error' | 'debug').
+  win.webContents.on('console-message', (e: any) => {
+    const level = String(e?.level ?? '');
+    if (level !== 'warning' && level !== 'error') return;
+    log.warn(`renderer ${level === 'error' ? 'error' : 'warn'}: ${e.message} (${path.basename(String(e.sourceId ?? ''))}:${e.lineNumber ?? '?'})`);
+  });
   win.webContents.on('render-process-gone', (_e, d) => log.error('renderer gone: ' + d.reason));
   win.webContents.setWindowOpenHandler(({ url }) => { if (/^https?:/.test(url)) shell.openExternal(url); return { action: 'deny' }; });
   win.webContents.on('will-navigate', (e, url) => { if (!url.startsWith('file:')) { e.preventDefault(); if (/^https?:/.test(url)) shell.openExternal(url); } });
@@ -450,7 +465,14 @@ async function studioEnv(signal: AbortSignal): Promise<MediaEnv> {
 }
 
 /** One Studio job: txt2img / img2img / inpaint / outpaint with the user's sampler, steps, CFG, seed and profile. */
+/** Test hook (acceptance mode only): sees the same progress readings the Studio gets. */
+let progressTap: ((p: JobProgress) => void) | null = null;
 async function studioGenerate(q: any): Promise<{ ok: boolean; item?: MediaItem; message: string; refused?: boolean; quality?: unknown }> {
+  // engine progress (steps / percent / elapsed) goes to the Studio at most once a second
+  let lastTick = 0;
+  return withProgress((p) => { const now = Date.now(); if (now - lastTick < 900) return; lastTick = now; emit({ type: 'studio', payload: { progress: p } }); progressTap?.(p); }, () => studioJob(q));
+}
+async function studioJob(q: any): Promise<{ ok: boolean; item?: MediaItem; message: string; refused?: boolean; quality?: unknown }> {
   if (studioAbort) return { ok: false, message: 'A Studio picture is already being made — wait for it or press Cancel.' };
   const ac = new AbortController();
   studioAbort = ac;
@@ -506,6 +528,7 @@ async function studioGenerate(q: any): Promise<{ ok: boolean; item?: MediaItem; 
 }
 
 // ---------------------------------------------------------------- image engine router (Studio shows the choice and why)
+const keyChecks: Partial<Record<CredProvider, KeyCheck>> = {};
 let conditioningCache: Awaited<ReturnType<typeof detectConditioning>> | null = null;
 async function engineStates(): Promise<EngineStates> {
   const m = loadSettings().media;
@@ -549,19 +572,7 @@ async function imageRoute(q: any): Promise<RouteDecision> {
  * Never sent to a cloud model.
  */
 async function analyzeReference(id: string, roles: string[]): Promise<{ ok: boolean; text: string; model?: string }> {
-  const buf = getReference(id);
-  if (!buf) return { ok: false, text: 'That reference picture has expired. Add it again.' };
-  if (!(await ollama.available())) return { ok: false, text: 'Picture analysis uses the local vision model, and Ollama is not running.' };
-  const want = loadSettings().visionModels.ollama;
-  const models = await ollama.listModels();
-  const model = models.find((x) => x === want || x === want + ':latest') ?? models.find((x) => /vl|vision|llava|moondream|gemma3|minicpm-v/i.test(x));
-  if (!model) return { ok: false, text: `No local vision model is installed (for example: ollama pull ${want}).` };
-  const focus = roles.length ? roles.join(', ') : 'general';
-  const mime = buf.readUInt32BE(0) === 0x89504e47 ? 'image/png' : buf[0] === 0xff && buf[1] === 0xd8 ? 'image/jpeg' : 'image/webp';
-  try {
-    const r = await ollama.chat({ model, temperature: 0.2, messages: [{ role: 'user', content: `List the visible traits of this picture that matter for these reference roles: ${focus}. Cover only what is visible (face/hair/silhouette, garments/fabric/colour/footwear, accessories, setting/architecture/lighting/colour grading, camera angle/framing/pose) as relevant. Short bullet points, no guesses about identity.`, images: [`data:${mime};base64,${buf.toString('base64')}`] }] });
-    return { ok: true, text: r.content.trim().slice(0, 1500), model };
-  } catch (e: any) { return { ok: false, text: 'The local vision model failed: ' + String(e?.message ?? e).slice(0, 200) }; }
+  return analyzeReferenceImage(getReference(id), roles, { ollama, visionModel: loadSettings().visionModels.ollama });
 }
 
 // ---------------------------------------------------------------- RAM alert (watchdog)
@@ -752,6 +763,266 @@ async function verifyImagesLive(): Promise<Record<string, unknown>> {
   return out;
 }
 
+// ---------------------------------------------------------------- real-app acceptance run (capture mode only)
+/**
+ * The v4.6 acceptance workflows, run in the real app with an isolated SAMMI_DATA. The UI is driven through its own
+ * buttons where a button exists, otherwise through the renderer bridge (renderer → IPC → main), never by calling engine
+ * code directly. Engines, Ollama and the GPU are real. Test pictures are synthetic (made by this project's own earlier
+ * test runs) and are copied into the isolated data folder. No native dialog is used and no folder outside the
+ * isolated data and the test fixtures is listed. Phase 1 ends with a real restart (app.relaunch); phase 2 checks what
+ * persisted, then the offline / consent / explanation checks. Result: logs\acceptance-v46.json (+ screenshots).
+ */
+async function verifyAcceptanceLive(phase: 1 | 2): Promise<void> {
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const js = (c: string) => win!.webContents.executeJavaScript(c);
+  const outArg = process.argv.find((a) => a.startsWith('--accept-out='));
+  const outDir = ensureDir(outArg ? outArg.slice('--accept-out='.length) : path.join(paths.logs, 'acceptance'));
+  const stateFile = path.join(paths.logs, 'acceptance-phase1.json');
+  const shot = async (name: string) => { try { const img = await win!.webContents.capturePage(); fs.writeFileSync(path.join(outDir, name + '.png'), img.toPNG()); return name + '.png'; } catch (e: any) { return 'screenshot failed: ' + e?.message; } };
+  const waitFor = async (expr: string, ms: number) => { const t = Date.now(); while (Date.now() - t < ms) { if (await js(expr).catch(() => false)) return true; await sleep(300); } return false; };
+  const W: Record<string, any> = phase === 1 ? {} : JSON.parse(fs.readFileSync(stateFile, 'utf8')).W;
+  const step = async (id: string, title: string, fn: () => Promise<Record<string, any>>) => {
+    const t0 = Date.now();
+    log.info(`acceptance ${id}: ${title}`);
+    try { const r = await fn(); W[id] = { title, seconds: Math.round((Date.now() - t0) / 100) / 10, ...r }; }
+    catch (e: any) { W[id] = { title, seconds: Math.round((Date.now() - t0) / 100) / 10, pass: false, error: String(e?.message ?? e).slice(0, 400) }; }
+    log.info(`acceptance ${id}: ${W[id].pass ? 'PASS' : 'FAIL'}`);
+  };
+  // every request the main process makes through fetch(); non-loopback hosts are what matter for Offline mode
+  const realFetch = globalThis.fetch;
+  const requests: { host: string; path: string; at: number }[] = [];
+  globalThis.fetch = (async (input: any, init?: any) => {
+    try { const u = new URL(typeof input === 'string' ? input : input?.url ?? String(input)); requests.push({ host: u.hostname, path: u.pathname, at: Date.now() }); } catch { /* not a URL */ }
+    return realFetch(input, init);
+  }) as typeof fetch;
+  const loopback = (h: string) => h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]';
+  const cloudSince = (t: number) => requests.filter((r) => r.at >= t && !loopback(r.host));
+  // the connectivity probe (modes.ts checkInternet: gstatic generate_204, then 1.1.1.1) sends no user data; in Hybrid /
+  // Online it is expected, so local jobs are judged on everything else. In Offline mode even the probe must not happen.
+  const isProbe = (r: { host: string; path: string }) => (/(^|\.)gstatic\.com$/.test(r.host) && r.path === '/generate_204') || (r.host === '1.1.1.1' && r.path === '/cdn-cgi/trace');
+  const uploadsSince = (t: number) => cloudSince(t).filter((r) => !isProbe(r));
+  const fixtures = ensureDir(path.join(paths.run, 'acceptance-fixtures'));
+  const fixture = (name: string) => path.join(fixtures, name);
+  const pick = async (name: string) => js(`window.sammi.refPick(${JSON.stringify(fixture(name))})`);
+  const gen = (q: any) => js(`window.sammi.studioGenerate(${JSON.stringify(q)})`) as Promise<any>;
+  const fileInfo = (item: any) => { const f = item?.file ? resolveMediaFile(item.file) : null; const d = f ? imageDims(fs.readFileSync(f)) : null; return { file: item?.file ?? null, engine: item?.engine ?? null, fileHeader: d }; };
+  const progress: JobProgress[] = [];
+  progressTap = (p) => progress.push(p);
+  const setMode = async (m: 'offline' | 'hybrid' | 'online') => { await js(`document.querySelector('#mode-switch button[data-mode="${m}"]').click()`); await sleep(1200); return loadSettings().networkMode; };
+
+  if (phase === 1) {
+    for (const f of ['src-portrait.png', 'src-palette.png', 'src-pose.png']) {
+      const src = path.join(paths.root, '..', 'Reports', 'evidence', 'v46', f);
+      if (fs.existsSync(src)) fs.copyFileSync(src, fixture(f));
+    }
+    await step('W01', 'Launch S.A.M.M.I.', async () => ({ pass: !!win && !win.isDestroyed() && (await js('document.readyState')) === 'complete', version: VERSION, data: DATA, tools: registry.names().length, startupMs: Date.now() - startedAt, screenshot: await shot('w01-launch') }));
+    await step('W02', 'Open Settings', async () => {
+      await js(`document.getElementById('btn-settings').click()`);
+      const open = await waitFor(`!document.getElementById('settings').classList.contains('hidden')`, 5000);
+      const s = await shot('w02-settings');
+      return { pass: open, screenshot: s };
+    });
+    await step('W03', 'Verify provider configuration', async () => {
+      const ps: any = await js('window.sammi.getSettings()');
+      const providerOptions: string[] = await js(`[...document.querySelectorAll('#sel-provider option')].map((o) => o.value)`);
+      const keyRows = await js(`['gemini','openai','anthropic'].map((p) => ({ p, test: !!document.querySelector('#settings .test-key[data-key="' + p + '"]') && !!document.getElementById('key-' + p + '-check'), remove: !!document.querySelector('#settings .del-key[data-key="' + p + '"]') }))`);
+      const need = ['ollama', 'gemini', 'openai', 'anthropic', 'llamacpp'];
+      return { pass: need.every((p) => providerOptions.includes(p)), provider: ps.provider, models: ps.models, providerOptions: [...new Set(providerOptions)], keyRows, keyHints: ps.keyHints, llamacppUrl: ps.llamacppUrl ?? loadSettings().llamacppUrl, screenshot: await shot('w03-providers') };
+    });
+    await step('W04', 'Verify secure credential storage', async () => {
+      // A clearly fake placeholder (not a credential) is stored through the same setEnvKey the Save button uses, read back,
+      // looked for in the file on disk, then removed. Nothing is sent: refreshModels is not called and the run is Offline.
+      await setMode('offline');
+      const t = Date.now();
+      const placeholder = 'sammi-acceptance-placeholder-NOT-A-KEY-' + crypto.randomBytes(6).toString('hex');
+      const before = getKey('OPENAI_API_KEY');
+      setEnvKey('OPENAI_API_KEY', placeholder);
+      const file = path.join(paths.config, 'secrets.dat');
+      const raw = fs.existsSync(file) ? fs.readFileSync(file) : Buffer.alloc(0);
+      const ps: any = publicSettings();
+      const r = { encrypted: keysEncrypted(), fileExists: raw.length > 0, plaintextOnDisk: raw.includes(Buffer.from(placeholder)), readBack: getKey('OPENAI_API_KEY') === placeholder, hint: ps.keyHints?.openai ?? null, hintHidesKey: !String(ps.keyHints?.openai ?? '').includes(placeholder.slice(0, -4)), envFilePlain: fs.existsSync(paths.envFile) && fs.readFileSync(paths.envFile, 'utf8').includes(placeholder) };
+      setEnvKey('OPENAI_API_KEY', before);
+      const removed = getKey('OPENAI_API_KEY') === before;
+      const sent = [...cloudSince(t)];
+      return { pass: r.encrypted && r.fileExists && !r.plaintextOnDisk && r.readBack && r.hintHidesKey && !r.envFilePlain && removed && sent.length === 0, ...r, removedAgain: removed, cloudRequestsDuring: sent };
+    });
+    await step('W05', 'Switch Offline, Hybrid and Online modes', async () => {
+      const seen: Record<string, string> = {};
+      for (const m of ['offline', 'hybrid', 'online', 'hybrid'] as const) seen[m + (seen[m] ? '2' : '')] = await setMode(m);
+      const pill = await js(`[...document.querySelectorAll('#mode-switch button')].filter((b) => b.classList.contains('active')).map((b) => b.dataset.mode)`);
+      return { pass: seen.offline === 'offline' && seen.hybrid === 'hybrid' && seen.online === 'online', seen, activeButton: pill, screenshot: await shot('w05-modes') };
+    });
+    await js(`document.getElementById('btn-settings-close')?.click()`);
+    await step('W06', 'Verify local model detection', async () => {
+      await refreshModels();
+      for (let i = 0; i < 20 && !mediaStatus.installed; i++) await sleep(300);
+      const engines = imageEngine.installs(true).map((e) => ({ kind: e.kind, root: e.root }));
+      return { pass: ollamaOnline && modelCache.ollama.length > 0 && engines.length > 0, ollamaOnline, ollamaModels: modelCache.ollama, llamacppOnline, llamacppModels: modelCache.llamacpp, imageEngines: engines, mediaInstalled: mediaStatus.installed };
+    });
+    await step('W07', 'Open Media Studio', async () => {
+      await js(`document.getElementById('btn-studio').click()`);
+      const open = await waitFor(`!document.getElementById('studio').classList.contains('hidden')`, 5000);
+      return { pass: open, engineLine: await js(`document.getElementById('st-engine').textContent`), screenshot: await shot('w07-studio') };
+    });
+    // W08 / W15 / W17 / W18 — one Studio job through the real Generate button on the local engine (ComfyUI)
+    await step('W08', 'Generate a local image (Studio Generate button, ComfyUI)', async () => {
+      await js(`document.querySelector('#studio [data-mode="txt2img"]').click()`);
+      await js(`(() => { const t = document.getElementById('st-prompt'); t.value = 'a glass teapot on a wooden table by a window, soft morning light, photo'; t.dispatchEvent(new Event('input')); document.getElementById('st-engine-pref').value = 'local'; document.getElementById('st-quality').value = 'standard'; document.getElementById('st-aspect').value = '4:3'; })()`);
+      progress.length = 0;
+      const t = Date.now();
+      await js(`document.getElementById('st-go').click()`);
+      await waitFor(`document.getElementById('st-go').disabled`, 5000);
+      let progressShot = '', progressText = '';
+      const done = await (async () => { const t1 = Date.now(); while (Date.now() - t1 < 15 * 60_000) { if (!(await js(`document.getElementById('st-go').disabled`))) return true; if (!progressShot && progress.some((p) => (p.step ?? 0) >= 3)) { await sleep(400); progressText = await js(`document.getElementById('st-progress-text').textContent`); progressShot = await shot('w18-progress'); } await sleep(500); } return false; })();
+      const status = await js(`document.getElementById('st-status').textContent`);
+      const item = listMedia(5).find((m) => m.kind === 'image' && new Date(m.created ?? 0).getTime() >= t - 2000) ?? listMedia(1)[0];
+      const fi = fileInfo(item);
+      W.__progressComfy = { readings: progress.length, withSteps: progress.filter((p) => p.step != null).length, last: progress[progress.length - 1] ?? null, uiText: progressText, screenshot: progressShot };
+      return { pass: done && /^Done/.test(status) && !!fi.fileHeader, status, ...fi, screenshot: await shot('w08-result') };
+    });
+    await step('W15', 'Run a ComfyUI workflow', async () => ({ pass: /ComfyUI/i.test(W.W08?.engine ?? '') || /ComfyUI/i.test(W.W08?.status ?? ''), engine: W.W08?.engine, note: 'The W08 job ran as a ComfyUI API workflow (checkpoint → sampler → decode → save graph built by the app).' }));
+    await step('W09', 'Edit an image locally (img2img through the bridge, local engine)', async () => {
+      const r = await pick('src-portrait.png');
+      if (!r.ok) return { pass: false, pick: r };
+      const t = Date.now();
+      const g = await gen({ mode: 'img2img', prompt: 'the same portrait as a watercolor painting', ref: r.ref, strength: 0.55, quality: 'standard', editEngine: 'local' });
+      return { pass: g.ok === true && uploadsSince(t).length === 0, message: g.message, ...fileInfo(g.item), quality: g.quality, uploadsDuring: uploadsSince(t), probesDuring: cloudSince(t).filter(isProbe).length };
+    });
+    await step('W12', 'Analyze an image with local vision', async () => {
+      const r = await pick('src-portrait.png');
+      const t = Date.now();
+      const a = await js(`window.sammi.refAnalyze(${JSON.stringify(r.ref)}, ['face', 'hair', 'outfit'])`);
+      return { pass: a.ok === true && String(a.text).length > 40 && uploadsSince(t).length === 0, model: a.model, text: String(a.text).slice(0, 600), uploadsDuring: uploadsSince(t), probesDuring: cloudSince(t).filter(isProbe).length };
+    });
+    // W10 / W11 / W13: two pictures, one carrying several roles, through IP-Adapter on ComfyUI
+    await step('W10', 'Use multiple reference images (local)', async () => {
+      const a = await pick('src-portrait.png'), b = await pick('src-palette.png');
+      const t = Date.now();
+      const cond = await js('window.sammi.imageConditioning()');
+      const g = await gen({ mode: 'references', provider: 'local', prompt: 'a woman reading in a cafe, illustration', aspect: '1:1', quality: 'standard', refs: [{ ref: a.ref, roles: ['face', 'hair', 'outfit'] }, { ref: b.ref, roles: ['palette'] }] });
+      W.__refs = g;
+      return { pass: g.ok === true && uploadsSince(t).length === 0, message: g.message, ...fileInfo(g.item), conditioning: { refsSupported: cond.refsSupported, faceSupported: cond.faceSupported, poseSupported: cond.poseSupported }, uploadsDuring: uploadsSince(t), probesDuring: cloudSince(t).filter(isProbe).length };
+    });
+    await step('W11', 'Assign multiple roles to one reference image', async () => ({ pass: W.W10?.pass === true && /Plus Face/i.test(W.W10?.engine ?? ''), engine: W.W10?.engine, roles: ['face', 'hair', 'outfit'], note: 'The first W10 picture carried face + hair + outfit; the engine label shows the Plus Face loader was used for its face role.' }));
+    await step('W13', 'Use IP-Adapter conditioning', async () => ({ pass: W.W10?.pass === true && /IP-Adapter/i.test(W.W10?.engine ?? ''), engine: W.W10?.engine }));
+    await step('W14', 'Use pose conditioning (OpenPose ControlNet)', async () => {
+      const p = await pick('src-pose.png'), f = await pick('src-portrait.png');
+      const t = Date.now();
+      const g = await gen({ mode: 'references', provider: 'local', prompt: 'a dancer on a stage, illustration', aspect: '3:4', quality: 'standard', refs: [{ ref: p.ref, roles: ['pose'] }, { ref: f.ref, roles: ['face'] }] });
+      return { pass: g.ok === true && /OpenPose/i.test(g.item?.engine ?? '') && uploadsSince(t).length === 0, message: g.message, ...fileInfo(g.item), uploadsDuring: uploadsSince(t), probesDuring: cloudSince(t).filter(isProbe).length };
+    });
+    await step('W19', 'Cancel a generation (Studio Cancel button)', async () => {
+      await js(`document.querySelector('#studio [data-mode="txt2img"]').click()`);
+      await js(`(() => { const t = document.getElementById('st-prompt'); t.value = 'a lighthouse in a storm, oil painting'; t.dispatchEvent(new Event('input')); document.getElementById('st-engine-pref').value = 'local'; document.getElementById('st-quality').value = 'high'; })()`);
+      progress.length = 0;
+      await js(`document.getElementById('st-go').click()`);
+      const t1 = Date.now(); while (Date.now() - t1 < 120_000 && !progress.some((p) => (p.step ?? 0) >= 2)) await sleep(300);
+      const atCancel = progress[progress.length - 1] ?? null;
+      const tc = Date.now();
+      await js(`document.getElementById('st-cancel').click()`);
+      const stopped = await waitFor(`!document.getElementById('st-go').disabled`, 60_000);
+      const uiMs = Date.now() - tc;
+      let queue: any = null; const comfy = loadSettings().media.comfyUrl;
+      for (let i = 0; i < 20; i++) { queue = await (await realFetch(comfy + '/queue')).json().catch(() => null); if (queue && !queue.queue_running?.length && !queue.queue_pending?.length) break; await sleep(500); }
+      const idle = !!queue && !queue.queue_running?.length && !queue.queue_pending?.length;
+      const status = await js(`document.getElementById('st-status').textContent`);
+      return { pass: stopped && idle && /Cancel/i.test(status), status, progressAtCancel: atCancel, uiReturnedMs: uiMs, comfyIdleAfter: idle, comfyQueue: queue && { running: queue.queue_running?.length, pending: queue.queue_pending?.length } };
+    });
+    // W16: Forge, chosen in Settings (local engine preference), started by the app itself
+    await step('W16', 'Run a Forge workflow', async () => {
+      const ps: any = await js('window.sammi.getSettings()');
+      imageEngine.stop(); await sleep(4000); // one engine at a time on a 4 GB GPU
+      await js(`window.sammi.updateSettings({ media: ${JSON.stringify({ ...ps.media, localImage: 'a1111' })} })`);
+      progress.length = 0;
+      const t = Date.now();
+      const g = await gen({ mode: 'txt2img', prompt: 'a red vintage bicycle against a brick wall, photo', engine: 'local', quality: 'standard', aspect: '1:1' });
+      W.__progressForge = { readings: progress.length, withSteps: progress.filter((p) => p.step != null).length, sample: progress.filter((p) => p.step != null).slice(-3) };
+      const fi = fileInfo(g.item);
+      imageEngine.stop(); await sleep(4000);
+      await js(`window.sammi.updateSettings({ media: ${JSON.stringify({ ...ps.media, localImage: ps.media.localImage })} })`);
+      return { pass: g.ok === true && /Forge/i.test(fi.engine ?? '') && uploadsSince(t).length === 0, message: g.message, ...fi, uploadsDuring: uploadsSince(t), probesDuring: cloudSince(t).filter(isProbe).length };
+    });
+    await step('W17', 'Verify image output and dimensions', async () => {
+      const rows = ['W08', 'W09', 'W10', 'W14', 'W16'].map((k) => ({ k, header: W[k]?.fileHeader ?? null, message: W[k]?.message ?? W[k]?.status ?? '' }));
+      const ok = rows.every((r) => { if (!r.header) return false; const m = String(r.message).match(/(\d+)×(\d+)/); return !m || (Number(m[1]) === r.header.width && Number(m[2]) === r.header.height); });
+      return { pass: ok, rows, note: 'The size the app reported in its message is compared with the size read from the saved PNG header.' };
+    });
+    await step('W18', 'Verify progress reporting', async () => {
+      const c = W.__progressComfy ?? {}, f = W.__progressForge ?? {};
+      return { pass: (c.withSteps ?? 0) > 0 && (f.withSteps ?? 0) > 0 && /step \d+\/\d+/.test(c.uiText ?? ''), comfyui: c, forge: f };
+    });
+    // W20: settings to check after the restart, then a real relaunch
+    await setMode('hybrid');
+    await js(`window.sammi.updateSettings({ media: { ...(${JSON.stringify((await js('window.sammi.getSettings()')).media)}), quality: 'high', aspect: '16:9' } })`);
+    W.__persist = { networkMode: loadSettings().networkMode, quality: loadSettings().media.quality, aspect: loadSettings().media.aspect, historyIds: (await js('window.sammi.studioHistory()')).map((m: any) => m.id ?? m.file).slice(0, 10) };
+    W.W20 = { title: 'Restart the application', relaunchAt: new Date().toISOString(), pid: process.pid };
+    globalThis.fetch = realFetch; progressTap = null;
+    fs.writeFileSync(stateFile, JSON.stringify({ W, requests: requests.filter((r) => !loopback(r.host)) }, null, 2));
+    log.info('acceptance phase 1 done — relaunching');
+    app.relaunch({ args: process.argv.slice(1).filter((a) => !a.startsWith('--verify-acceptance')).concat('--verify-acceptance=phase2') });
+    return;
+  }
+
+  // ---------------- phase 2 (after the restart)
+  const p1 = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  W.W20 = { ...W.W20, pass: process.pid !== W.W20.pid, newPid: process.pid, restartedAt: new Date().toISOString(), screenshot: await shot('w20-after-restart') };
+  await step('W21', 'Configuration and history persist', async () => {
+    const s = loadSettings(); const want = W.__persist;
+    const hist = (await js('window.sammi.studioHistory()')).map((m: any) => m.id ?? m.file);
+    const kept = want.historyIds.filter((id: string) => hist.includes(id));
+    return { pass: s.networkMode === want.networkMode && s.media.quality === 'high' && s.media.aspect === '16:9' && kept.length === want.historyIds.length && kept.length > 0, expected: want, now: { networkMode: s.networkMode, quality: s.media.quality, aspect: s.media.aspect, historyKept: kept.length } };
+  });
+  await step('W22', 'Cloud requests are blocked in Offline mode', async () => {
+    await js(`document.getElementById('btn-settings').click()`); await sleep(500);
+    const mode = await setMode('offline');
+    await js(`document.getElementById('btn-settings-close')?.click()`);
+    const t = Date.now();
+    const a = await gen({ mode: 'txt2img', prompt: 'a mountain lake at dawn', engine: 'cloud', quality: 'draft' });
+    const r = await pick('src-portrait.png');
+    const b = await gen({ mode: 'references', provider: 'openai', cloudConsent: true, prompt: 'a portrait', refs: [{ ref: r.ref, roles: ['face'] }] });
+    const c = await js(`window.sammi.checkApiKey('openai')`).catch((e: any) => ({ error: String(e) }));
+    const route = await js(`window.sammi.imageRoute({ op: 'txt2img', preferred: 'cloud' })`);
+    await refreshModels();
+    const sent = cloudSince(t);
+    return {
+      pass: mode === 'offline' && sent.length === 0 && !(a.ok && !/sketch|local/i.test(a.item?.engine ?? '')) && b.ok === false,
+      cloudTxt2img: { ok: a.ok, message: a.message, engine: a.item?.engine ?? null }, cloudReferences: { ok: b.ok, message: b.message },
+      keyTest: c?.settings?.keyChecks?.openai ?? c, route: { engine: route.engine, reason: route.reason }, cloudRequestsDuring: sent,
+      method: 'Every fetch() made by the main process was recorded; Chromium-level traffic from the renderer is not covered by this spy (the renderer loads only local files).',
+    };
+  });
+  await step('W23', 'Image uploads require explicit consent', async () => {
+    await setMode('hybrid');
+    const r = await pick('src-portrait.png');
+    const t = Date.now();
+    const refs = await gen({ mode: 'references', provider: 'openai', prompt: 'a portrait', refs: [{ ref: r.ref, roles: ['face'] }] });
+    const edit = await gen({ mode: 'img2img', prompt: 'make it blue', ref: r.ref, editEngine: 'openai' });
+    const vary = await gen({ mode: 'variation', ref: r.ref, prompt: '' });
+    const route = await js(`window.sammi.imageRoute({ op: 'references', refs: 1, preferred: 'openai', cloudConsent: false })`);
+    const sent = uploadsSince(t);
+    return { pass: refs.ok === false && /Send these pictures/.test(refs.message) && edit.ok === false && /Send this picture/i.test(edit.message) && vary.ok === false && sent.length === 0, references: refs.message, edit: edit.message, variation: vary.message, route: { engine: route.engine, reason: route.reason }, uploadsAttempted: sent };
+  });
+  await step('W24', 'Unsupported capabilities are clearly explained', async () => {
+    const cases: [string, any][] = [
+      ['references on Forge', { op: 'references', refs: 2, preferred: 'forge' }],
+      ['variation on ComfyUI', { op: 'variation', refs: 1, preferred: 'comfyui' }],
+      ['inpaint with no mask on the free engine', { op: 'inpaint', preferred: 'pollinations' }],
+      ['cloud edit without consent', { op: 'img2img', refs: 1, preferred: 'openai', cloudConsent: false }],
+    ];
+    const rows: any[] = [];
+    for (const [label, q] of cases) { const d = await js(`window.sammi.imageRoute(${JSON.stringify(q)})`); rows.push({ label, engine: d.engine, reason: d.reason, considered: d.considered?.filter((c: any) => !c.ok).slice(0, 4) }); }
+    const noKey = await gen({ mode: 'variation', ref: (await pick('src-portrait.png')).ref, prompt: '', cloudConsent: true });
+    return { pass: rows.every((r) => String(r.reason).length > 15) && noKey.ok === false && String(noKey.message).length > 15, routes: rows, variationWithoutKey: noKey.message, screenshot: await shot('w24-explained') };
+  });
+  globalThis.fetch = realFetch; progressTap = null;
+  const ids = Array.from({ length: 24 }, (_, i) => 'W' + String(i + 1).padStart(2, '0'));
+  const summary = ids.map((id) => ({ id, title: W[id]?.title ?? '(not run)', pass: W[id]?.pass === true }));
+  const out = { at: new Date().toISOString(), version: VERSION, data: DATA, method: 'Real app (Electron, capture mode) with an isolated SAMMI_DATA; UI buttons and the renderer bridge; real engines, Ollama and GPU; synthetic test pictures; restart via app.relaunch.', passed: summary.filter((s) => s.pass).length, total: 24, summary, workflows: W, cloudRequestsPhase1: p1.requests, cloudRequestsPhase2: requests.filter((r) => !loopback(r.host)) };
+  fs.writeFileSync(path.join(paths.logs, 'acceptance-v46.json'), JSON.stringify(out, null, 2));
+  fs.writeFileSync(path.join(outDir, 'acceptance-v46.json'), JSON.stringify(out, null, 2));
+  log.info(`acceptance: ${out.passed}/24 passed`);
+}
+
 // ---------------------------------------------------------------- IPC
 function registerIpc() {
   ipcMain.handle('submit-text', (_e, text: string, source: 'typed' | 'voice') => { agent.handle(text, source); });
@@ -789,11 +1060,37 @@ function registerIpc() {
     rawEmit(a ? { type: 'speak-audio', payload: { text: line, lang, ...a } } : { type: 'speak', payload: { text: line, lang, interruptible: true } });
     return { engine: a?.engine ?? 'system' };
   });
+  const keyNameOf = (provider: string): KeyName | undefined => provider === 'brave' ? 'BRAVE_API_KEY' : provider === 'elevenlabs' ? 'ELEVENLABS_API_KEY' : provider === 'anthropic' ? 'ANTHROPIC_API_KEY' : MEDIA_KEYS[provider];
   ipcMain.handle('set-api-key', async (_e, provider: string, key: string) => {
-    const name: KeyName | undefined = provider === 'brave' ? 'BRAVE_API_KEY' : provider === 'elevenlabs' ? 'ELEVENLABS_API_KEY' : provider === 'anthropic' ? 'ANTHROPIC_API_KEY' : MEDIA_KEYS[provider];
+    const name = keyNameOf(String(provider));
     if (!name) throw new Error('unknown provider ' + provider);
-    setEnvKey(name, key.trim());
+    setEnvKey(name, String(key ?? '').trim());
+    delete keyChecks[provider as CredProvider]; // a new key has not been checked yet
+    log.info(`API key saved for ${provider}`); // never the key
     await refreshModels();
+    const ps = publicSettings(); emit({ type: 'settings', payload: ps });
+    return ps;
+  });
+  ipcMain.handle('delete-api-key', async (_e, provider: string) => {
+    const name = keyNameOf(String(provider));
+    if (!name) throw new Error('unknown provider ' + provider);
+    setEnvKey(name, '');
+    delete keyChecks[provider as CredProvider];
+    log.info(`API key removed for ${provider}`);
+    await refreshModels();
+    const ps = publicSettings(); emit({ type: 'settings', payload: ps });
+    return ps;
+  });
+  // "Test": one real authenticated request (model list, no generation) with the saved key; the result is shown as-is.
+  ipcMain.handle('check-api-key', async (_e, provider: string) => {
+    if (!CRED_PROVIDERS.includes(provider as CredProvider)) throw new Error('unknown provider ' + provider);
+    const p = provider as CredProvider;
+    const name: KeyName = p === 'openai' ? 'OPENAI_API_KEY' : p === 'gemini' ? 'GEMINI_API_KEY' : 'ANTHROPIC_API_KEY';
+    const c = loadSettings().networkMode === 'offline'
+      ? { provider: p, status: 'unreachable' as const, detail: 'Offline mode is on, so the key was not sent anywhere.', checkedAt: Date.now() }
+      : await checkKey(p, getKey(name));
+    keyChecks[p] = c;
+    log.info(`API key check for ${p}: ${c.status}${c.httpStatus ? ' (' + c.httpStatus + ')' : ''}`);
     const ps = publicSettings(); emit({ type: 'settings', payload: ps });
     return ps;
   });
@@ -1059,12 +1356,20 @@ app.whenReady().then(async () => {
     telemetry.on('telemetry', (t) => emit({ type: 'telemetry', payload: t }));
     await refreshModels().catch(() => {});
     await calibrateEngine().catch(() => {});
+    const acceptance = process.argv.find((x) => x.startsWith('--verify-acceptance'));
+    if (acceptance) {
+      // the acceptance run replaces the screenshot demo; phase 1 ends in a real restart into phase 2
+      await ensureOllama().catch(() => {});
+      for (let i = 0; i < 40 && !(await ollama.available()); i++) await new Promise((r) => setTimeout(r, 500));
+      try { await verifyAcceptanceLive(acceptance.endsWith('=phase2') ? 2 : 1); } catch (e: any) { log.error('acceptance run failed: ' + (e?.message ?? e)); }
+    } else
     await runCaptureDemo(win!, emit, () => ({ ...publicSettings(), sttOnline: stt.installed() }), path.join(paths.guide, 'images'), { media: listMedia().find((m) => m.kind === 'video') ?? listMedia()[0], snoozeState: () => scheduler.ramSnoozedUntil, verifyFile: path.join(paths.logs, 'capture-verify.json') });
     if (process.argv.includes('--verify-picker')) { const v = await verifyPickerLive(); log.info('picker verify: ' + JSON.stringify(v.pass)); }
     if (process.argv.includes('--verify-images')) { const v = await verifyImagesLive(); log.info('image verify: ' + JSON.stringify(v.pass)); }
     if (process.argv.includes('--verify-watchdog')) { const v = await verifyWatchdogLive(); log.info('watchdog verify: ' + JSON.stringify(v.pass)); }
     shuttingDown = true;
     telemetry.stop();
+    try { imageEngine.stop(); } catch { /* ignore */ } // only an engine this run started
     if (ollamaChild?.pid) { try { await ollama.unloadAll(); execFileSync('taskkill', ['/T', '/F', '/PID', String(ollamaChild.pid)], { windowsHide: true, stdio: 'ignore', timeout: 5000 }); } catch { /* ignore */ } } // only an Ollama this run started
     app.exit(0);
     return;

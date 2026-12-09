@@ -125,13 +125,13 @@ const core = (() => {
 const logEl = $('log');
 const items = new Map();
 function render(li, e) {
-  const badge = e.status ? `<span class="badge ${e.status}">${esc(e.status.toUpperCase())}</span>` : '';
+  const badge = e.status ? `<span class="badge ${esc(e.status)}">${esc(e.status.toUpperCase())}</span>` : '';
   const who = { user: 'You', assistant: 'S.A.M.M.I.', tool: 'Tool' + (e.tool ? ' · ' + e.tool : ''), system: e.tool || 'System', error: 'Error', approval: 'Approval', citation: 'Sources' }[e.kind] || e.kind;
   let body = esc(e.text || '').replace(/\n/g, '<br>');
   if (e.kind === 'citation') body = (e.citations || []).map((c, i) => `<a href="#" data-url="${esc(c.url)}">[${i + 1}] ${esc(c.title || c.url)}</a>`).join('<br>');
   if (e.media) {
     const src = mediaSrc(e.media.file);
-    body = `“${esc(e.media.prompt)}”` + (e.media.kind === 'video' ? `<video src="${src}" controls playsinline loop muted></video>` : `<img src="${src}" alt="">`) + `<div class="dim">${esc(e.media.engine)}</div>`;
+    body = `“${esc(e.media.prompt)}”` + (e.media.kind === 'video' ? `<video src="${esc(src)}" controls playsinline loop muted></video>` : `<img src="${esc(src)}" alt="">`) + `<div class="dim">${esc(e.media.engine)}</div>`;
   }
   li.className = `msg ${e.kind} ${e.status || ''}`;
   li.innerHTML = `<div class="meta"><span>${esc(who)}</span>${badge}</div>${body}`;
@@ -371,7 +371,7 @@ async function loadGallery() {
   if (!pc.online) { g.innerHTML = '<div class="empty">Connect to your PC to see its Media Studio gallery.</div>'; return; }
   const r = await json('GET', pc.url() + '/api/media', auth(), null, 8000);
   const list = r.json?.items || [];
-  g.innerHTML = list.length ? list.map((m) => `<div class="item">${m.kind === 'video' ? `<video src="${mediaSrc(m.file)}" muted loop playsinline preload="metadata"></video>` : `<img src="${mediaSrc(m.file)}" loading="lazy" alt="">`}<span class="kind">${m.kind.toUpperCase()}</span><div class="cap">${esc(m.prompt)}</div></div>`).join('') : '<div class="empty">Nothing yet — create your first image above.</div>';
+  g.innerHTML = list.length ? list.map((m) => `<div class="item">${m.kind === 'video' ? `<video src="${esc(mediaSrc(m.file))}" muted loop playsinline preload="metadata"></video>` : `<img src="${esc(mediaSrc(m.file))}" loading="lazy" alt="">`}<span class="kind">${esc(String(m.kind).toUpperCase())}</span><div class="cap">${esc(m.prompt)}</div></div>`).join('') : '<div class="empty">Nothing yet — create your first image above.</div>';
   g.querySelectorAll('video').forEach((v) => v.addEventListener('click', () => (v.paused ? v.play() : v.pause())));
 }
 $('m-refresh').onclick = loadGallery;

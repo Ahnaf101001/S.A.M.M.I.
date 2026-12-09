@@ -5,7 +5,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { spawn } from 'child_process';
 import type { ImageRequest, VideoRequest, MediaResult } from './common';
-import { poll, extFromMime, sizeFor, aspectOf, ASPECTS } from './common';
+import { poll, extFromMime, sizeFor, aspectOf, ASPECTS, reportProgress, hasProgressListener } from './common';
 import { ratioOf, planLocal, nativeBase, LocalPlan, imageDims } from './quality';
 import { a1111Sampler, a1111Scheduler } from './profile';
 
@@ -78,23 +78,83 @@ export function comfyFirstOutput(hist: any, prefer: 'image' | 'video'): { filena
   return (prefer === 'video' ? all.find(isVid) : all.find((f) => !/\.(mp4|webm|mov)$/i.test(f.filename))) ?? all[0] ?? null;
 }
 
+/**
+ * Step progress from ComfyUI: it sends {type:'progress', data:{value, max, prompt_id}} over /ws to the client that queued
+ * the job. Connected only while someone is listening (withProgress); if the socket cannot open, progress falls back to
+ * elapsed time. Returns the latest reading and a close function.
+ */
+export async function comfyProgressSocket(base: string, clientId: string, Ws: any = (globalThis as any).WebSocket): Promise<{ latest: (promptId: string) => { value: number; max: number } | undefined; close: () => void }> {
+  const none = { latest: () => undefined, close: () => undefined };
+  if (typeof Ws !== 'function') return none;
+  const seen = new Map<string, { value: number; max: number }>();
+  let ws: any;
+  try {
+    ws = new Ws(base.replace(/^http/i, 'ws') + '/ws?clientId=' + encodeURIComponent(clientId));
+    const opened = await new Promise<boolean>((res) => {
+      const t = setTimeout(() => res(false), 2000);
+      ws.addEventListener('open', () => { clearTimeout(t); res(true); });
+      ws.addEventListener('error', () => { clearTimeout(t); res(false); });
+    });
+    if (!opened) { try { ws.close(); } catch { /* ignore */ } return none; }
+    ws.addEventListener('message', (ev: any) => {
+      if (typeof ev.data !== 'string') return; // binary frames are preview images
+      try {
+        const m = JSON.parse(ev.data);
+        if (m?.type === 'progress' && Number.isFinite(m.data?.value) && Number.isFinite(m.data?.max) && m.data.max > 0) seen.set(String(m.data.prompt_id ?? ''), { value: m.data.value, max: m.data.max });
+      } catch { /* not JSON */ }
+    });
+  } catch { return none; }
+  return { latest: (id) => seen.get(id) ?? seen.get(''), close: () => { try { ws.close(); } catch { /* ignore */ } } };
+}
+
 export async function comfyRun(url: string, graph: any, prefer: 'image' | 'video', timeoutMs: number, signal?: AbortSignal, onTick?: (s: number) => void) {
   const base = trim(url);
-  const r = await fetch(base + '/prompt', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ prompt: graph, client_id: 'sammi' }), signal });
-  const j: any = await r.json().catch(() => ({}));
-  if (!r.ok || !j.prompt_id) throw new Error('ComfyUI rejected the workflow: ' + JSON.stringify(j.error ?? j.node_errors ?? j).slice(0, 300));
-  const id = j.prompt_id as string;
-  const out = await poll(async () => {
-    const h: any = await (await fetch(`${base}/history/${id}`, { signal })).json().catch(() => ({}));
-    const entry = h?.[id];
-    if (!entry) return undefined;
-    if (entry.status?.status_str === 'error') throw new Error('ComfyUI job failed: ' + JSON.stringify(entry.status?.messages ?? '').slice(0, 300));
-    return comfyFirstOutput(entry, prefer) ?? (entry.status?.completed ? null : undefined);
-  }, { everyMs: 1000, timeoutMs, signal, onTick });
+  const listening = hasProgressListener();
+  const clientId = listening ? 'sammi-' + Math.random().toString(36).slice(2, 10) : 'sammi';
+  const sock = listening ? await comfyProgressSocket(base, clientId) : null;
+  let out: Awaited<ReturnType<typeof comfyFirstOutput>> | null | undefined;
+  try {
+    const r = await fetch(base + '/prompt', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ prompt: graph, client_id: clientId }), signal });
+    const j: any = await r.json().catch(() => ({}));
+    if (!r.ok || !j.prompt_id) throw new Error('ComfyUI rejected the workflow: ' + JSON.stringify(j.error ?? j.node_errors ?? j).slice(0, 300));
+    const id = j.prompt_id as string;
+    const tick = (s: number) => {
+      onTick?.(s);
+      const p = sock?.latest(id);
+      reportProgress(p ? { engine: 'ComfyUI', elapsedS: s, step: p.value, steps: p.max, percent: Math.round((p.value / p.max) * 100) } : { engine: 'ComfyUI', elapsedS: s });
+    };
+    try {
+      out = await poll(async () => {
+        const h: any = await (await fetch(`${base}/history/${id}`, { signal })).json().catch(() => ({}));
+        const entry = h?.[id];
+        if (!entry) return undefined;
+        if (entry.status?.status_str === 'error') throw new Error('ComfyUI job failed: ' + JSON.stringify(entry.status?.messages ?? '').slice(0, 300));
+        return comfyFirstOutput(entry, prefer) ?? (entry.status?.completed ? null : undefined);
+      }, { everyMs: 1000, timeoutMs, signal, onTick: tick });
+    } catch (e) {
+      // Cancelled or timed out: stop the job inside ComfyUI too, so the GPU is not left rendering a picture nobody will see.
+      await comfyStopJob(base, id).catch(() => undefined);
+      throw e;
+    }
+  } finally { sock?.close(); }
   if (!out) throw new Error('ComfyUI finished but produced no output file (does the workflow end with a Save node?).');
   const v = await fetch(`${base}/view?filename=${encodeURIComponent(out.filename)}&subfolder=${encodeURIComponent(out.subfolder)}&type=${encodeURIComponent(out.type)}`, { signal });
   if (!v.ok) throw new Error('could not download ComfyUI output');
   return { buf: Buffer.from(await v.arrayBuffer()), ext: path.extname(out.filename).slice(1) || extFromMime(v.headers.get('content-type'), prefer === 'video' ? 'mp4' : 'png') };
+}
+
+/**
+ * Stop one ComfyUI job: remove it from the pending queue, or interrupt it if it is the one running.
+ * Only this job is touched — another client's running job is never interrupted.
+ */
+export async function comfyStopJob(url: string, promptId: string, fetchImpl: typeof fetch = fetch): Promise<'removed' | 'interrupted' | 'not-found'> {
+  const base = trim(url);
+  const q: any = await (await fetchImpl(base + '/queue', { signal: AbortSignal.timeout(5000) })).json().catch(() => ({}));
+  const has = (list: any) => Array.isArray(list) && list.some((item: any) => Array.isArray(item) && item[1] === promptId);
+  const post = (p: string, body: unknown) => fetchImpl(base + p, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(5000) });
+  if (has(q?.queue_running)) { await post('/interrupt', { prompt_id: promptId }); return 'interrupted'; }
+  if (has(q?.queue_pending)) { await post('/queue', { delete: [promptId] }); return 'removed'; }
+  return 'not-found';
 }
 
 /** Upscale models ComfyUI can see (models/upscale_models). */
@@ -243,6 +303,44 @@ async function a1111Upscale(base: string, b64: string, target: { width: number; 
   return up.ok && uj.image ? String(uj.image).replace(/^data:[^,]+,/, '') : null;
 }
 
+/**
+ * While a WebUI request is in flight, cancelling it also asks the server to stop (/sdapi/v1/interrupt): aborting the HTTP
+ * request alone leaves Forge/Automatic1111 rendering. Returns the function that removes the listener once the request ends.
+ */
+export function a1111InterruptOnAbort(base: string, signal?: AbortSignal, fetchImpl: typeof fetch = fetch): () => void {
+  if (!signal) return () => undefined;
+  const onAbort = () => { void fetchImpl(base + '/sdapi/v1/interrupt', { method: 'POST', signal: AbortSignal.timeout(5000) }).catch(() => undefined); };
+  if (signal.aborted) { onAbort(); return () => undefined; }
+  signal.addEventListener('abort', onAbort, { once: true });
+  return () => signal.removeEventListener('abort', onAbort);
+}
+
+/**
+ * While a WebUI request runs, read /sdapi/v1/progress once a second and report the sampler step, percent and the
+ * server's ETA. Only when someone is listening (withProgress). Returns the stop function.
+ */
+export function a1111ProgressWhile(base: string, label: string, fetchImpl: typeof fetch = fetch, everyMs = 1000): () => void {
+  if (!hasProgressListener()) return () => undefined;
+  const t0 = Date.now();
+  let stopped = false;
+  const report = reportProgress; // captured here: the async context is still the job's
+  const loop = async () => {
+    while (!stopped) {
+      await new Promise((r) => setTimeout(r, everyMs));
+      if (stopped) break;
+      const elapsedS = Math.round((Date.now() - t0) / 1000);
+      try {
+        const j: any = await (await fetchImpl(base + '/sdapi/v1/progress?skip_current_image=true', { signal: AbortSignal.timeout(3000) })).json();
+        const steps = Number(j?.state?.sampling_steps) || undefined, step = Number.isFinite(j?.state?.sampling_step) ? Number(j.state.sampling_step) : undefined;
+        if (stopped) break;
+        report({ engine: label, elapsedS, step, steps, percent: Number.isFinite(j?.progress) ? Math.round(j.progress * 100) : undefined, etaS: Number.isFinite(j?.eta_relative) && j.eta_relative > 0 ? Math.round(j.eta_relative) : undefined });
+      } catch { if (!stopped) report({ engine: label, elapsedS }); }
+    }
+  };
+  void loop();
+  return () => { stopped = true; };
+}
+
 export async function a1111Image(url: string, r: ImageRequest, o: A1111Opts = {}): Promise<MediaResult> {
   const base = trim(url);
   const target = r.target ?? { width: r.width, height: r.height };
@@ -250,7 +348,9 @@ export async function a1111Image(url: string, r: ImageRequest, o: A1111Opts = {}
   const plan = planLocal(target, nativeBase(model), { upscaler: true, lowMemory: !!o.lowMemory, baseOverride: o.baseOverride, noHires: o.noHires });
   const body: any = { prompt: r.prompt, negative_prompt: r.negative, steps: r.steps, width: plan.base.width, height: plan.base.height, ...a1111TuneFields(o.tune), seed: r.seed, batch_size: 1, n_iter: 1 };
   if (plan.hires > 1) Object.assign(body, { enable_hr: true, hr_scale: Number(plan.hires.toFixed(3)), hr_upscaler: 'Latent', denoising_strength: 0.45, hr_second_pass_steps: Math.max(10, Math.round(r.steps * 0.6)) });
-  const res = await fetch(base + '/sdapi/v1/txt2img', { method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: o.signal, body: JSON.stringify(body) });
+  const stopOnCancel = a1111InterruptOnAbort(base, o.signal);
+  const stopProgress = a1111ProgressWhile(base, o.label ?? 'Automatic1111');
+  const res = await fetch(base + '/sdapi/v1/txt2img', { method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: o.signal, body: JSON.stringify(body) }).finally(() => { stopOnCancel(); stopProgress(); });
   const j: any = await res.json().catch(() => ({}));
   if (!res.ok || !j.images?.[0]) throw new Error(`${o.label ?? 'Automatic1111'} error: ` + JSON.stringify(j.detail ?? j.error ?? j).slice(0, 300));
   try { model = JSON.parse(j.info ?? '{}').sd_model_name ?? model; } catch { /* ignore */ }
@@ -283,7 +383,9 @@ export async function a1111Img2Img(url: string, src: { buf: Buffer; ext: string 
     ...a1111TuneFields(o.tune), seed: r.seed, width: gen.width, height: gen.height, denoising_strength: Math.max(0.05, Math.min(1, denoise)), resize_mode: 0, batch_size: 1, n_iter: 1,
   };
   if (o.mask) Object.assign(body, { mask: o.mask.toString('base64'), mask_blur: o.maskBlur ?? 4, inpainting_fill: o.fill ?? 1, inpaint_full_res: false, inpainting_mask_invert: 0 });
-  const res = await fetch(base + '/sdapi/v1/img2img', { method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: o.signal, body: JSON.stringify(body) });
+  const stopOnCancel = a1111InterruptOnAbort(base, o.signal);
+  const stopProgress = a1111ProgressWhile(base, o.label ?? 'Automatic1111');
+  const res = await fetch(base + '/sdapi/v1/img2img', { method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: o.signal, body: JSON.stringify(body) }).finally(() => { stopOnCancel(); stopProgress(); });
   const j: any = await res.json().catch(() => ({}));
   if (!res.ok || !j.images?.[0]) throw new Error(`${o.label ?? 'Automatic1111'} img2img error: ` + JSON.stringify(j.detail ?? j.error ?? j).slice(0, 300));
   try { model = JSON.parse(j.info ?? '{}').sd_model_name ?? model; } catch { /* ignore */ }
