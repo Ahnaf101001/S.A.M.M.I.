@@ -62,7 +62,7 @@ const EN_CALL = [
 ];
 const EN_WHO = [
   "I'm S.A.M.M.I. — Sophisticated Adaptive Multimodal Machine Intelligence, but Sammy to you. I run this PC, dig up answers, make pictures, and keep you out of trouble. Mostly.",
-  "Sammy. Your PC's brain, your research desk and your favourite bad influence — the helpful kind.",
+  "Sammy — S.A.M.M.I., Sophisticated Adaptive Multimodal Machine Intelligence. Your PC's brain, your research desk and your favourite bad influence — the helpful kind.",
 ];
 const BN_NICK = [
   'স্যামি — একদম ঠিক। তোমার মুখে নামটা বেশ লাগে।',
@@ -71,6 +71,37 @@ const BN_NICK = [
 ];
 const BN_CALL = ['এই তো আমি। বলো?', 'হুম? শুনছি।', 'হাজির। কী লাগবে?'];
 const BN_WHO = ['আমি S.A.M.M.I. — Sophisticated Adaptive Multimodal Machine Intelligence, তবে তোমার স্যামি। পিসি চালাই, উত্তর খুঁজে দিই, ছবি বানাই, আর তোমাকে ঝামেলা থেকে দূরে রাখি।'];
+
+/** "What does S.A.M.M.I. stand for?" — answered from fixed text so a small model can never get it wrong. */
+export const FULL_NAME = 'Sophisticated Adaptive Multimodal Machine Intelligence';
+const EN_ACRONYM = [
+  `S.A.M.M.I. stands for ${FULL_NAME}. But Sammy suits me better, don't you think?`,
+  `${FULL_NAME} — that's the full S.A.M.M.I. Sammy for short, and I do prefer short.`,
+];
+const BN_ACRONYM = [`S.A.M.M.I. মানে ${FULL_NAME}। তবে আমাকে স্যামি বলেই ডেকো।`];
+const ME = String.raw`(?<![a-z])(?:${NAME}|your name|ur name|tomar nam|tomar naam|তোমার নাম)(?:'?s)?(?![a-z])`;
+const W = String.raw`[^a-z\u0980-\u09ff]+`, WORD = String.raw`[a-z']+${W}`;
+const KEY = String.raw`(?:abbreviation|acronym|full form|full meaning|meaning|expansion|long form|full name|stands? for|short for)`;
+const ACRONYM_RES = [
+  // "the full abbreviation for sammy", "what's the full form of your name", "tell me the meaning of S.A.M.M.I."
+  new RegExp(String.raw`${KEY}${W}(?:${WORD}){0,2}?(?:of|for)${W}(?:the${W})?(?:word${W}|name${W})?${ME}`, 'i'),
+  // "what does sammy (fully) mean / stand for", "what does the S.A.M.M.I.S stands for"
+  new RegExp(String.raw`(?:what|wat)${W}(?:${WORD}){0,2}?${ME}${W}(?:${WORD}){0,2}?(?:stands? for|mean|short for|abbreviat)`, 'i'),
+  // "sammy full form", "sammy stands for what", "S.A.M.M.I. meaning"
+  new RegExp(String.raw`${ME}${W}(?:${WORD})?(?:stands? for|is short for|full form|full meaning|meaning|abbreviation|acronym|expansion)`, 'i'),
+  // Banglish / Bangla: "tomar naam er full form ki", "স্যামি মানে কী", "S.A.M.M.I. এর পূর্ণরূপ কী"
+  new RegExp(String.raw`${ME}\s*(?:er|এর)?\s*(?:full form|ful form|purno rup|purnorup|mane|পূর্ণরূপ|পুরো নাম|মানে|ফুল ফর্ম)`, 'i'),
+];
+/** Leading "Sammy," / "Hey Sammy what…" only addresses her; the question must be about the name itself. */
+const VOCATIVE = new RegExp(String.raw`^(?:(?:hey|hi|hello|ok|okay|yo|so)\s+)?${NAME}(?:\s*[,!:;-]+\s*|\s+(?=(?:what|who|how|tell|can|could|please|do|does|is|whats|what's)\b))`, 'i');
+
+/** True when the user asks what S.A.M.M.I. stands for (also inside a longer, rambling voice transcript). */
+export function isAcronymQuestion(text: string): boolean {
+  const t = text.toLowerCase().replace(/[“”"]/g, '').replace(/\s+/g, ' ').trim();
+  if (!t || t.length > 300) return false;
+  const body = t.replace(VOCATIVE, '');
+  return ACRONYM_RES.some((r) => r.test(body));
+}
 
 const NICK_PATTERNS = [
   // "you're sammy", "you are sammi", "your name is sami", "i'll call you sammy", "can i call you sammy?", "is your name sammy"
@@ -106,6 +137,7 @@ export function withAddress(line: string, terms: string[], mood: 'plain' | 'task
 }
 
 export function nameBanter(text: string, lang: Lang, terms: string[] = []): string | null {
+  if (isAcronymQuestion(text)) return pick(lang === 'bn' || /[ঀ-৿]|tomar/i.test(text) ? BN_ACRONYM : EN_ACRONYM);
   const parts = sentences(text);
   if (!parts.length || parts.length > 4) return null;
   let kind: 'nick' | 'call' | 'who' | null = null;

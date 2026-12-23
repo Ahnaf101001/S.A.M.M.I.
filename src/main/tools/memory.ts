@@ -3,6 +3,7 @@ import * as os from 'os';
 import * as path from 'path';
 import type { ToolDef } from './registry';
 import { isExcluded, isExcludedReal, EXCLUSION_REFUSAL } from '../exclusion';
+import { searchKnowledge, knowledgeContext } from '../knowledge';
 import { searchVault, readNote, writeNote, appendNote, replaceInNote, slugify, archiveNote, resolveNote, vaultRoot, Embedder, listMemories, forgetMemories } from '../vault';
 
 let embedder: Embedder | undefined;
@@ -66,6 +67,24 @@ export const memoryTools: ToolDef[] = [
       const hits = await searchVault(a.query, a.limit, embedder);
       if (!hits.length) return { ok: true, summary: `Nothing in memory matches "${a.query}".`, data: [] };
       return { ok: true, data: hits, summary: hits.map((h) => `[${h.path}] ${h.title}: ${h.snippet}`).join('\n') };
+    },
+  },
+  {
+    name: 'sammi_help', domain: 'memory',
+    description: "Look up S.A.M.M.I.'s own user manual, installation guide and start/stop guide. Use for ANY question about S.A.M.M.I. herself: installing, updating, starting/stopping, wake word, push-to-talk, hotkeys, voice and languages, Offline/Hybrid/Online modes, API keys, local models, memory vault, approval gate, phone app, image engine, settings, logs and troubleshooting. Answer only from the returned excerpts.",
+    parameters: { type: 'object', properties: { question: { type: 'string', description: "The user's question about S.A.M.M.I., in English" } }, required: ['question'] },
+    tier: 1, describe: (a: any) => `Look up the S.A.M.M.I. manual: "${String(a.question).slice(0, 80)}"`,
+    examples: ['How do I turn on the wake word?', 'How do I install S.A.M.M.I. on another PC?', 'How do I stop Sammy completely?', 'What does Hybrid mode do?', 'Why is my mic not working with Sammy?', 'How do I connect the phone app?',
+      'tomake kivabe offline e chalabo?', 'sammi er wake word kivabe chalu korbo?', 'স্যামি কীভাবে বন্ধ করব?', 'তোমার ভয়েস কীভাবে বদলাব?'],
+    run: async (a: any) => {
+      const hits = searchKnowledge(String(a.question), 3);
+      if (!hits.length) return { ok: true, summary: `The S.A.M.M.I. manual has nothing on "${a.question}". Say so plainly; do not guess.`, data: [] };
+      const first = hits[0].text.replace(/[*`#>|]/g, '').replace(/\s+/g, ' ').trim();
+      return {
+        ok: true, data: hits,
+        summary: `Excerpts from the S.A.M.M.I. manual (answer from these only; name the setting or command exactly as written):\n\n${knowledgeContext(hits)}`,
+        say: `From the manual, ${hits[0].heading.split(' › ').pop()}: ${first.slice(0, 220).replace(/\s\S*$/, '')}…`,
+      };
     },
   },
   {

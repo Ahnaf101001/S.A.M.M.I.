@@ -12,7 +12,7 @@ describe('tool registry', () => {
     const count = (d: string) => reg.list().filter((t) => t.domain === d).length;
     assert.equal(count('os'), 8, 'Window & OS');
     assert.equal(count('hardware'), 10, 'Hardware & optimization (incl. memory_report, optimize_memory)');
-    assert.equal(count('memory'), 9, 'Memory vault (incl. list / forget)');
+    assert.equal(count('memory'), 10, 'Memory vault (incl. list / forget) + sammi_help (self-documentation RAG)');
     assert.equal(count('developer'), 5, 'Developer');
     assert.equal(count('web'), 4, 'Web');
     assert.ok(count('productivity') >= 4, 'Productivity');

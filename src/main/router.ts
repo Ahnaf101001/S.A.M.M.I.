@@ -3,10 +3,12 @@
 // which picks tools automatically via function calling.
 
 import { planLaunch } from './tools/launcher';
+import { isSelfHelpQuestion } from './knowledge';
 
 export interface Route { tool: string; args: Record<string, unknown>; respond: 'direct' | 'llm' }
 
-type Rule = { re: RegExp; build: (m: RegExpMatchArray, text: string) => Route | null };
+/** `text` has the wake word and politeness stripped; `original` is what the user actually said. */
+type Rule = { re: RegExp; build: (m: RegExpMatchArray, text: string, original: string) => Route | null };
 
 const clean = (s: string) => s.trim().replace(/^(the|my|a|an)\s+/i, '').replace(/[.!?।]+$/, '').replace(/\s+(app|application|please|now)$/i, '').trim();
 
@@ -27,6 +29,7 @@ const RULES: Rule[] = [
   { re: /(ভলিউম|সাউন্ড|শব্দ)\s*(বাড়াও|বাড়িয়ে দাও)/, build: () => ({ tool: 'set_volume', args: { action: 'up' }, respond: 'direct' }) },
   { re: /(ভলিউম|সাউন্ড|শব্দ)\s*(কমাও|কমিয়ে দাও)/, build: () => ({ tool: 'set_volume', args: { action: 'down' }, respond: 'direct' }) },
   { re: /(আবহাওয়া|বৃষ্টি হবে)/, build: () => ({ tool: 'weather', args: {}, respond: 'llm' }) },
+  { re: /(র‍্যাম|র্যাম|মেমরি|সিপিইউ).*(কে খাচ্ছে|কে নিচ্ছে|খাচ্ছে|বেশি কেন|এত বেশি)|(কোন (অ্যাপ|প্রোগ্রাম)).*(র‍্যাম|র্যাম|মেমরি)/, build: (_m, t) => (/সিপিইউ/.test(t) ? { tool: 'top_processes', args: { sort: 'cpu' }, respond: 'llm' } : { tool: 'memory_report', args: {}, respond: 'llm' }) },
   { re: /(র‍্যাম|র্যাম|সিপিইউ|জিপিইউ|কম্পিউটারের অবস্থা|পিসির অবস্থা)/, build: () => ({ tool: 'system_telemetry', args: {}, respond: 'llm' }) },
   // ---- time ----
   { re: /^(what('?s| is) the time|what time is it|time now|koyta baje|কয়টা বাজে|what('?s| is) (the )?(date|day)( today)?|aj ki bar|আজ কী বার|what day is it)\b/i, build: () => ({ tool: 'get_datetime', args: {}, respond: 'direct' }) },
@@ -130,6 +133,9 @@ const RULES: Rule[] = [
   } },
   { re: /^(?:show|go to|take me to|browse)\s+(?:my\s+)?(this pc|my computer|(?:the\s+)?[a-z]\s*(?:drive|:)|drive\s+[a-z]|downloads|documents|desktop|pictures|recycle bin)$/i, build: (m) => ({ tool: 'open_app', args: { name: clean(m[1]) }, respond: 'direct' }) },
   { re: /^(.{2,40}?)\s+(?:kholo|khulo|open koro|chalu koro|খোলো|খুলো|চালু করো)$/i, build: (m) => ({ tool: 'open_app', args: { name: clean(m[1]) }, respond: 'direct' }) },
+  // ---- questions about S.A.M.M.I. herself → her own manual (RAG); last, so real commands always win ----
+  // (the original text: "sammi er wake word kivabe…" is only about her because it names her)
+  { re: /^[\s\S]{8,}$/, build: (_m, t, orig) => (isSelfHelpQuestion(orig) ? { tool: 'sammi_help', args: { question: t }, respond: 'llm' } : null) },
 ];
 
 const BN_APP: Record<string, string> = { 'ক্যালকুলেটর': 'calculator', 'নোটপ্যাড': 'notepad', 'ক্রোম': 'chrome', 'ব্রাউজার': 'msedge', 'সেটিংস': 'settings', 'এক্সপ্লোরার': 'explorer', 'পেইন্ট': 'paint' };
@@ -140,7 +146,7 @@ export function routeIntent(text: string): Route | null {
   for (const r of RULES) {
     const m = t.match(r.re);
     if (!m) continue;
-    const route = r.build(m, t);
+    const route = r.build(m, t, text);
     if (!route) continue;
     // Compound questions ("free space on H: and my GPU temp?") need the LLM to plan several tools.
     if (route.respond === 'llm' && /\b(and|also|plus|then|as well as)\b.*\b(what|how|is|are|which|who|when|where|my|the)\b|\s(এবং|আর)\s/i.test(t)) return null;

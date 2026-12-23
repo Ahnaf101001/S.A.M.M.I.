@@ -69,6 +69,16 @@ export function holdStep(h: UnloadHold, reading: { gpuTemp?: number | null; ramP
   return { hold: h, released: false };
 }
 
+/**
+ * Pre-loading the local model ahead of the first question must not itself push RAM into the alert band (v4.7.1: after a RAM hold,
+ * the warm-up put ~2 GB straight back and the alert fired again). Allowed only when usage plus the model's size stays
+ * `marginPct` below the alert level; otherwise the model loads when the user actually asks something.
+ */
+export function preloadFits(ramPct: number | null | undefined, modelBytes: number, totalBytes: number, alertPct: number, marginPct = 5): boolean {
+  if (ramPct == null || !totalBytes || !modelBytes) return true;
+  return ramPct + (modelBytes / totalBytes) * 100 < alertPct - marginPct;
+}
+
 /** Automatic pre-loading (warm-up) is allowed only without a hold. */
 export const canAutoWarm = (h: UnloadHold) => !h.reason;
 /** On-demand questions during a heat hold run on the CPU while the GPU is still above the resume temperature. */

@@ -4,7 +4,7 @@ import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'path';
 import { planServices, ServiceOrchestrator, backoffMs, RestartBudget, type ServiceAdapter, type PlanInput } from '../main/services';
-import { NO_HOLD, holdPolicy, startHold, holdStep, canAutoWarm, cpuOnlyNow } from '../main/thermal';
+import { NO_HOLD, holdPolicy, startHold, holdStep, canAutoWarm, cpuOnlyNow, preloadFits } from '../main/thermal';
 import { buildLlamaArgs, nextGpuLayers, fitMargin, aliasFor, parseOffload, discoverLlama, resolveOllamaGguf, blobDigest } from '../main/llamaserver';
 import { classifyProviderError, classifyThrown, pickGeminiModel, ProviderHealthBook } from '../main/providerHealth';
 import { modelSizeB, isSmallModel } from '../main/agent';
@@ -310,5 +310,17 @@ describe('v4.7 outpaint seam pass', () => {
     assert.equal(off['48'], undefined); assert.deepEqual(off['9'].inputs.images, ['24', 0]);
     const inp = comfyMaskedGraph('m.safetensors', 'inpaint', { src: 's.png', mask: 'k.png' }, R as any, 0.7, { width: 768, height: 512 }, {});
     assert.equal(inp['48'], undefined);
+  });
+});
+
+describe('v4.7.1: pre-load only when the model fits under the RAM alert level', () => {
+  const GB = 1073741824;
+  test('23 Dec case: 86.9 % + 1.9 GB on 15.7 GB would cross 90 % → no pre-load', () => {
+    assert.equal(preloadFits(86.9, 1.9 * GB, 15.7 * GB, 90), false);
+  });
+  test('plenty of room → pre-load; unknown size or reading → allowed', () => {
+    assert.equal(preloadFits(60, 1.9 * GB, 15.7 * GB, 90), true);
+    assert.equal(preloadFits(null, 1.9 * GB, 15.7 * GB, 90), true);
+    assert.equal(preloadFits(80, 0, 15.7 * GB, 90), true);
   });
 });

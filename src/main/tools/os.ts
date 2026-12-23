@@ -155,7 +155,7 @@ $p.ProcessName + ' — ' + $p.MainWindowTitle`;
   },
   {
     name: 'set_volume', domain: 'os', description: 'Get or set the master system volume (0-100), step it up/down, or mute/unmute.',
-    parameters: { type: 'object', properties: { action: { type: 'string', enum: ['get', 'set', 'up', 'down', 'mute', 'unmute'] }, level: { type: 'number', minimum: 0, maximum: 100 } }, required: ['action'] },
+    parameters: { type: 'object', properties: { action: { type: 'string', enum: ['get', 'set', 'up', 'down', 'mute', 'unmute'], description: 'set = go to an exact level (give level, e.g. "volume to 30" → set, 30); up/down = step louder/quieter by level (default 10); get = read; mute/unmute' }, level: { type: 'number', minimum: 0, maximum: 100, description: 'Target percent for set, or step size for up/down' } }, required: ['action'] },
     tier: 1, describe: (a: any) => `Volume ${a.action} ${a.level ?? ''}`,
     examples: ['Set volume to 40', 'Turn the volume up', 'Mute', 'volume komao'],
     run: async (a: any) => {
@@ -173,7 +173,7 @@ $p.ProcessName + ' — ' + $p.MainWindowTitle`;
   },
   {
     name: 'set_brightness', domain: 'os', description: 'Get or set built-in display brightness (0-100). Works on laptop panels.',
-    parameters: { type: 'object', properties: { action: { type: 'string', enum: ['get', 'set', 'up', 'down'] }, level: { type: 'number', minimum: 0, maximum: 100 } }, required: ['action'] },
+    parameters: { type: 'object', properties: { action: { type: 'string', enum: ['get', 'set', 'up', 'down'], description: 'set = go to an exact level (give level, e.g. "brightness 70" → set, 70); up/down = step by level (default 15); get = read' }, level: { type: 'number', minimum: 0, maximum: 100, description: 'Target percent for set, or step size for up/down' } }, required: ['action'] },
     tier: 1, describe: (a: any) => `Brightness ${a.action} ${a.level ?? ''}`,
     examples: ['Set brightness to 70', 'Dim the screen', 'brightness barao'],
     run: async (a: any) => {
@@ -191,7 +191,7 @@ if ($new -ne $cur) { Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBr
   },
   {
     name: 'toggle_system_setting', domain: 'os', description: 'Turn Windows Dark Mode, Wi-Fi or Bluetooth on or off.',
-    parameters: { type: 'object', properties: { setting: { type: 'string', enum: ['dark_mode', 'wifi', 'bluetooth'] }, state: { type: 'string', enum: ['on', 'off'] } }, required: ['setting', 'state'] },
+    parameters: { type: 'object', properties: { setting: { type: 'string', enum: ['dark_mode', 'wifi', 'bluetooth'] }, state: { type: 'string', enum: ['on', 'off'], description: '"light mode" means dark_mode off' } }, required: ['setting', 'state'] },
     tier: 2, describe: (a: any) => `Turn ${a.setting.replace('_', ' ')} ${a.state.toUpperCase()} (changes a Windows system setting)`,
     examples: ['Turn on dark mode', 'Switch off Bluetooth', 'wifi off koro'],
     run: async (a: any) => {

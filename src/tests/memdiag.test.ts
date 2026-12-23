@@ -72,15 +72,26 @@ describe('RAM alert hysteresis', () => {
     ramAlertDecision(st, 87, t + 21 * 60_000, cfg);                          // dips but not below 85 → not re-armed
     ramAlertDecision(st, 92, t + 22 * 60_000, cfg);
     assert.equal(ramAlertDecision(st, 92, t + 22 * 60_000 + 11_000, cfg).notify, false);
-    ramAlertDecision(st, 80, t + 23 * 60_000, cfg);                          // below 85 → re-armed
-    ramAlertDecision(st, 93, t + 24 * 60_000, cfg);
-    assert.equal(ramAlertDecision(st, 93, t + 24 * 60_000 + 11_000, cfg).notify, true);
+    ramAlertDecision(st, 80, t + 23 * 60_000, cfg);                          // below 85 …
+    ramAlertDecision(st, 80, t + 28 * 60_000 + 1, cfg);                      // … for 5 minutes → re-armed
+    ramAlertDecision(st, 93, t + 29 * 60_000, cfg);
+    assert.equal(ramAlertDecision(st, 93, t + 29 * 60_000 + 11_000, cfg).notify, true);
   });
   test('escalation to severe is reported once, reminders after 30 min', () => {
     const st = fresh(); const t = 10_000_000;
     ramAlertDecision(st, 91, t, cfg); assert.equal(ramAlertDecision(st, 91, t + 11_000, cfg).level, 'critical');
     const sev = ramAlertDecision(st, 96, t + 2 * 60_000, cfg); assert.deepEqual(sev, { notify: true, level: 'severe' });
     assert.equal(ramAlertDecision(st, 97, t + 5 * 60_000, cfg).notify, false);
-    assert.equal(ramAlertDecision(st, 97, t + 33 * 60_000, cfg).notify, true);
+    assert.equal(ramAlertDecision(st, 97, t + 63 * 60_000, cfg).notify, true); // hourly reminder
+  });
+  test('23 Dec case: a brief dip (own model unloaded) does not re-arm, and hovering at 92–95 % stays quiet', () => {
+    const st = fresh(); const t = 10_000_000; const m = 60_000; let sent = 0;
+    const at = (p: number, min: number) => { if (ramAlertDecision(st, p, t + min * m, cfg).notify) sent++; };
+    at(93, 0); at(93, 0.2);                       // 2:33 critical
+    at(95.1, 2); at(95.1, 2.2);                   // 2:35 severe (escalation, once)
+    at(84, 6); at(86.9, 6.5);                     // model unloaded: dips below 85 for 30 s only
+    for (let k = 7; k <= 50; k += 0.5) at(k % 2 ? 94.9 : 95.2, k); // hovers around 95 % for 45 minutes
+    assert.equal(sent, 2, 'only the first critical and one severe alert');
+    at(95, 63); assert.equal(sent, 3, 'then one hourly reminder');
   });
 });

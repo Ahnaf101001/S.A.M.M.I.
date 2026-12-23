@@ -1,6 +1,6 @@
 import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { nameBanter, mentionsName, PERSONA, wakeAck, VOICE_STYLE, polish, isCloser } from '../main/persona';
+import { nameBanter, isAcronymQuestion, mentionsName, PERSONA, wakeAck, VOICE_STYLE, polish, isCloser } from '../main/persona';
 import { stripWakeWord, parseConfirmation } from '../main/lang';
 import { prosodyPlan, engineOrder } from '../main/tts';
 import { ToolRegistry } from '../main/tools/registry';
@@ -25,7 +25,20 @@ describe('nickname: Sammy / Sammi / Sami / S.A.M.M.I. / স্যামি', () 
     assert.ok(nameBanter('Sammy?', 'en'));
     assert.ok(nameBanter('S.A.M.M.I.', 'en'));
     assert.match(nameBanter('Who are you?', 'en')!, /sammy/i);
+    for (let i = 0; i < 20; i++) assert.match(nameBanter('Who are you?', 'en')!, /Sophisticated Adaptive Multimodal Machine Intelligence/);
     assert.match(nameBanter('তোমার নাম কি?', 'bn')!, /[ঀ-৿]/);
+  });
+  test('"what does S.A.M.M.I. stand for" gets the full name instantly', () => {
+    for (const t of ['Sammy, what does S.A.M.M.I. fully mean?', 'The full abbreviation for Sammy.', 'What does SAMMI stand for?', 'what is the full form of your name', 'S.A.M.M.I. meaning', 'Sammy full form', 'what is sammy short for', 'tomar naam er full form ki', 'S.A.M.M.I. এর পূর্ণরূপ কী?',
+      // the real voice transcripts from the 23 Dec log
+      'Sammy, what is the full meaning of S.A.M.M.I.?', 'I made the full abbreviation like what does the S.A.M.M.I.S stands for, what the A stands for, what the M.M.I.S stands for']) {
+      const r = nameBanter(t, /[ঀ-৿]|tomar/.test(t) ? 'bn' : 'en');
+      assert.ok(r && r.includes('Sophisticated Adaptive Multimodal Machine Intelligence'), `no full name for "${t}": ${r}`);
+    }
+    for (const t of ['Sammy, what does this error mean?', 'what does NASA stand for', 'Sammy what does nasa stand for', 'meaning of life', 'what is the full form of CPU', 'Call Sammy and tell him the full form of CPU', "what's your name", 'Sammy, meaning you will do it later?', 'open notepad']) {
+      assert.equal(isAcronymQuestion(t), false, `not an acronym question: "${t}"`);
+      if (!/your name/.test(t)) assert.doesNotMatch(nameBanter(t, 'en') ?? '', /Sophisticated/, `no acronym answer for "${t}"`);
+    }
   });
   test('real requests that mention her name go to the agent, not banter', () => {
     for (const t of ['Sammy, open Chrome', 'Sammy what is the weather', 'You are Sammy, now clean my temp files', 'open notepad', 'call sammy at 5pm tomorrow please']) assert.equal(nameBanter(t, 'en'), null, t);

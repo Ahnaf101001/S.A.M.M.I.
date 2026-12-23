@@ -6,10 +6,11 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as http from 'http';
 import * as crypto from 'crypto';
+import * as os from 'os';
 import type { HudEvent, PublicSettings, ProviderId, MediaItem } from '../shared/types';
 import { paths, ensureDir, PACKAGED, DATA } from './paths';
-import { loadSettings, updateSettings, setEnvKey, getKey, Settings, MEDIA_KEYS, KeyName, migrateEnvKeys, keysEncrypted } from './config';
-import { PERF, ollamaPolicy, NO_HOLD, holdPolicy, startHold, holdStep, cpuOnlyNow, canAutoWarm, type UnloadHold } from './thermal';
+import { loadSettings, updateSettings, setEnvKey, getKey, Settings, MEDIA_KEYS, KeyName, migrateEnvKeys, keysEncrypted, SAMMI_LOCAL_MODEL, SAMMI_LOCAL_BASE } from './config';
+import { PERF, ollamaPolicy, NO_HOLD, holdPolicy, startHold, holdStep, cpuOnlyNow, canAutoWarm, preloadFits, type UnloadHold } from './thermal';
 import { resolveProvider, checkInternet, Availability } from './modes';
 import { RemoteServer, lanAddresses, RemoteDevice } from './remote';
 import { ensureTls, shortFingerprint, compactFingerprint } from './tls';
@@ -47,7 +48,7 @@ import { checkKey, maskKey, CRED_PROVIDERS, type KeyCheck, type CredProvider } f
 import { configureMemDiag, diagnoseMemory, toastText, ramStats, latestReport, type MemReport } from './memdiag';
 import { LlamaServerManager, discoverLlama, llamaDirs, resolveOllamaGguf, ollamaModelsDir, aliasFor, fitMargin, blobDigest, portFree, queryVram, gpuProcessMemory, type GgufRef } from './llamaserver';
 import { setLlamaCppRuntime } from './providers/llamacpp';
-import { setOllamaCpuOnly } from './providers/ollama';
+import { setOllamaCpuOnly, resetModelFallback } from './providers/ollama';
 import { listGeminiModels, probeGeminiModel } from './providers/gemini';
 import { ServiceOrchestrator, planServices, type ServiceAdapter } from './services';
 import { providerHealth, pickGeminiModel, type ClassifiedError } from './providerHealth';
@@ -55,12 +56,31 @@ import { isExcluded } from './exclusion';
 import type { ServicesView } from '../shared/types';
 
 const log = createLogger('main');
-const VERSION = '4.7.0';
+const VERSION = app.getVersion(); // from package.json — never drifts from the installer version
 const CAPTURE_MODE = process.argv.includes('--capture-screenshots');
 const START_HIDDEN = process.argv.includes('--hidden');
 const SHUTDOWN_CMD = process.argv.includes('--shutdown'); // "Stop S.A.M.M.I." shortcut of the installed app
 
-app.setAppUserModelId('ai.sammi.desktop');
+const APP_ID = 'ai.sammi.desktop';
+// productName is already "S.A.M.M.I." (dev and packaged), so this pins the name without moving Electron's userData folder.
+app.setName('S.A.M.M.I.');
+app.setAppUserModelId(APP_ID);
+/**
+ * Windows shows a toast's sender from the AppUserModelID. The installer's Start-menu shortcut names it, but a developer
+ * copy (electron.exe) or the portable zip has no such shortcut, so Windows fell back to "Electron". Registering the
+ * ID's display name and icon for the current user (HKCU, no elevation) makes every toast say "S.A.M.M.I.".
+ * The uninstaller removes the key.
+ */
+function registerToastIdentity() {
+  if (process.platform !== 'win32') return;
+  const key = 'HKCU\\Software\\Classes\\AppUserModelId\\' + APP_ID;
+  const icon = path.join(paths.assets, 'icon.png');
+  const values: [string, string][] = [['DisplayName', 'S.A.M.M.I.']];
+  if (fs.existsSync(icon) && !icon.includes('.asar')) values.push(['IconUri', icon]);
+  for (const [name, data] of values) {
+    execFile('reg.exe', ['add', key, '/v', name, '/t', 'REG_SZ', '/d', data, '/f'], { windowsHide: true, timeout: 5000 }, (err) => { if (err) log.warn(`toast identity: could not set ${name}: ${err.message}`); });
+  }
+}
 // Wake-word audio must keep running while the HUD is hidden; the neural-core animation is paused manually instead.
 app.commandLine.appendSwitch('disable-renderer-backgrounding');
 app.commandLine.appendSwitch('disable-background-timer-throttling');
@@ -96,6 +116,8 @@ llamaMgr.log = (m) => log.info(m);
 setLlamaCppRuntime({ url: () => (llamaMgr.owned && llamaMgr.state === 'running' ? llamaMgr.url : undefined), headers: () => llamaMgr.authHeader() });
 let unloadHold: UnloadHold = NO_HOLD;
 let lastGpuTemp: number | null = null;
+let lastRamPct: number | null = null;
+let preloadSkipNoted = '';
 const holdPol = () => { const s = loadSettings(); return holdPolicy(ollamaPolicy(s.thermalMode, s).unloadAtC, s.watchdog.ramPercent); };
 setOllamaCpuOnly(() => cpuOnlyNow(unloadHold, lastGpuTemp, holdPol()));
 let cloudListedAt = 0;
@@ -286,6 +308,7 @@ function applyGpuPreference() {
  */
 async function thermalGuard(gpuTemp: number | null | undefined, ramPct?: number | null) {
   if (gpuTemp != null) lastGpuTemp = gpuTemp;
+  if (ramPct != null) lastRamPct = ramPct;
   const s = loadSettings();
   const pol = ollamaPolicy(s.thermalMode, s);
   const hp = holdPol();
@@ -293,7 +316,7 @@ async function thermalGuard(gpuTemp: number | null | undefined, ramPct?: number 
   const step = holdStep(unloadHold, { gpuTemp, ramPct }, hp);
   unloadHold = step.hold;
   if (step.released) {
-    const text = was === 'thermal' ? `🌡 GPU cooled to ${gpuTemp}°C — the local model may use the GPU again.` : `RAM is back to ${ramPct}% — the local model may preload again.`;
+    const text = was === 'thermal' ? `🌡 GPU cooled to ${gpuTemp}°C — the local model may use the GPU again.` : `RAM is back to ${ramPct}% — the local model loads again when there is room, or when you next ask.`;
     log.info('unload hold released: ' + text);
     agent.logEntry({ kind: 'system', text });
     if (was === 'thermal' && llamaMgr.owned && llamaMgr.gpuLayersUsed === '0' && agent.state === 'idle') restartLlama('GPU cooled', loadSettings().llamacpp.gpuLayers).catch(() => {});
@@ -527,11 +550,20 @@ async function refreshModels(forceCloud = false) {
   }
   // llama-server serves one model; use whatever it reports.
   if (lc.length && !lc.includes(loadSettings().models.llamacpp)) updateSettings({ models: { ...loadSettings().models, llamacpp: lc[0] } });
+  // S.A.M.M.I.'s own model (ollama/Modelfile): once installed, switch from the stock base model one time only.
+  if (o.includes(SAMMI_LOCAL_MODEL)) {
+    resetModelFallback();
+    const s0 = loadSettings();
+    if (!s0.sammiModelAdopted) {
+      updateSettings({ sammiModelAdopted: true, ...(s0.models.ollama === SAMMI_LOCAL_BASE ? { models: { ...s0.models, ollama: SAMMI_LOCAL_MODEL } } : {}) });
+      if (s0.models.ollama === SAMMI_LOCAL_BASE) log.info(`using ${SAMMI_LOCAL_MODEL} (S.A.M.M.I. persona + 4 GB tuning) instead of ${SAMMI_LOCAL_BASE}`);
+    }
+  }
   // Auto-detect: if the configured Ollama model isn't installed, pick the best installed chat model.
   const s = loadSettings();
   if (o.length && !o.includes(s.models.ollama) && !o.includes(s.models.ollama + ':latest')) {
     const chat = o.filter((m) => !/embed|vl|vision|llava|moondream|whisper/i.test(m));
-    const pick = ['qwen2.5', 'llama3.2', 'llama3.1', 'qwen3', 'gemma3', 'mistral', 'phi'].map((p) => chat.find((m) => m.startsWith(p))).find(Boolean) ?? chat[0];
+    const pick = ['sammi-qwen2.5', 'qwen2.5', 'llama3.2', 'llama3.1', 'qwen3', 'gemma3', 'mistral', 'phi'].map((p) => chat.find((m) => m.startsWith(p))).find(Boolean) ?? chat[0];
     if (pick) { updateSettings({ models: { ...s.models, ollama: pick } }); log.info('auto-selected Ollama model ' + pick); }
   }
   const cur = loadSettings();
@@ -539,7 +571,18 @@ async function refreshModels(forceCloud = false) {
   const usesLocal = resolveProvider(cur.networkMode, cur.provider, availability(), 'system').provider === 'ollama';
   if (!canAutoWarm(unloadHold) && usesLocal && warmedModel !== cur.models.ollama && ollamaOnline) log.info(`not preloading ${cur.models.ollama}: ${unloadHold.reason} hold since ${new Date(unloadHold.since).toLocaleTimeString()}`);
   checkDuplicateModels().catch(() => {});
+  let roomToPreload = true;
   if (ollamaOnline && usesLocal && canAutoWarm(unloadHold) && pol.warmOnStart && warmedModel !== cur.models.ollama && o.length) {
+    const sizes = await ollama.modelSizes();
+    const bytes = sizes[cur.models.ollama] ?? sizes[cur.models.ollama + ':latest'] ?? 0;
+    roomToPreload = preloadFits(lastRamPct, bytes, os.totalmem(), cur.watchdog.ramPercent);
+    if (!roomToPreload && preloadSkipNoted !== cur.models.ollama) {
+      preloadSkipNoted = cur.models.ollama;
+      log.info(`not preloading ${cur.models.ollama}: RAM ${lastRamPct}% + ${(bytes / 1073741824).toFixed(1)} GB model would reach the ${cur.watchdog.ramPercent}% alert level; it loads when asked`);
+    }
+  }
+  if (ollamaOnline && usesLocal && canAutoWarm(unloadHold) && roomToPreload && pol.warmOnStart && warmedModel !== cur.models.ollama && o.length) {
+    preloadSkipNoted = '';
     warmedModel = cur.models.ollama;
     agent.logEntry({ kind: 'system', text: `Loading local model ${warmedModel} (keeps ${pol.keepAlive} after last use, ${cur.thermalMode} mode)…` });
     ollama.warm(warmedModel).then((w) => { log.info(`warmed ${warmedModel} in ${w.ms}ms`); agent.logEntry({ kind: 'system', text: w.ok ? `Local model ${warmedModel} ready (${(w.ms / 1000).toFixed(1)}s)` : `Could not load ${warmedModel}` }); }).catch(() => { warmedModel = ''; });
@@ -1923,6 +1966,7 @@ process.on('unhandledRejection', (e) => log.error('unhandledRejection', e));
 app.whenReady().then(async () => {
   log.info(`S.A.M.M.I. ${VERSION} starting (pid ${process.pid}) capture=${CAPTURE_MODE}`);
   initVault();
+  if (!CAPTURE_MODE) registerToastIdentity();
   try { const moved = migrateEnvKeys(); log.info(`API keys: ${keysEncrypted() ? 'encrypted with Windows DPAPI' : 'plain .env (encryption unavailable)'}${moved ? ` — moved ${moved} key(s) out of .env` : ''}`); } catch (e) { log.warn('key migration failed: ' + (e as Error).message); }
   loadSettings();
   saveProfileNote();

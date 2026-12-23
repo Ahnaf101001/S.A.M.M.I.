@@ -102,13 +102,13 @@ export function tokenize(s: string): string[] {
 }
 const STOP = new Set('the a an and or of to in on for is are was were be it this that with my me i you your what which who how do does did at by from as about please can could'.split(' '));
 
-function trigrams(s: string): Map<string, number> {
+export function trigrams(s: string): Map<string, number> {
   const m = new Map<string, number>();
   const t = ' ' + s.toLowerCase().replace(/\s+/g, ' ') + ' ';
   for (let i = 0; i < t.length - 2; i++) { const g = t.slice(i, i + 3); m.set(g, (m.get(g) ?? 0) + 1); }
   return m;
 }
-function cosineMap(a: Map<string, number>, b: Map<string, number>) {
+export function cosineMap(a: Map<string, number>, b: Map<string, number>) {
   let dot = 0, na = 0, nb = 0;
   a.forEach((v, k) => { na += v * v; const w = b.get(k); if (w) dot += v * w; });
   b.forEach((v) => (nb += v * v));

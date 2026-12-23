@@ -15,6 +15,7 @@ import { paths, ensureDir } from './paths';
 import { listNotes, vaultRoot } from './vault';
 import { argsTouchExcluded, EXCLUSION_REFUSAL } from './exclusion';
 import { createLogger, isLoggerQuiet } from './logger';
+import { isSelfHelpQuestion } from './knowledge';
 
 const log = createLogger('agent');
 
@@ -47,19 +48,30 @@ const STOP = new Set(['the', 'and', 'for', 'you', 'your', 'can', 'what', 'how', 
 
 export function selectTools(text: string, tools: ToolDef[], max = 14): ToolDef[] {
   if (tools.length <= max) return tools;
-  const words = text.toLowerCase().match(/[\p{L}\p{N}]{3,}/gu)?.filter((w) => !STOP.has(w)).map((w) => w.replace(/(ing|es|s)$/, '')) ?? [];
+  // \p{M} + ZWJ: Bangla vowel signs, virama and the র‍্য conjunct are combining marks — without them "র‍্যাম" splits apart
+  const words = text.toLowerCase().match(/[\p{L}\p{N}\p{M}\u200d]{3,}/gu)?.filter((w) => !STOP.has(w)).map((w) => w.replace(/(ing|es|s)$/, '')) ?? [];
   const scored = tools.map((t) => {
     const hay = `${t.name.replace(/_/g, ' ')} ${t.description} ${t.examples.join(' ')}`.toLowerCase();
     let score = 0;
     for (const w of words) if (w.length >= 3 && hay.includes(w)) score += t.name.includes(w) ? 3 : 1;
     return { t, score };
   });
-  const core = scored.filter((x) => CORE_TOOLS.includes(x.t.name)).map((x) => x.t);
-  const rest = scored.filter((x) => !CORE_TOOLS.includes(x.t.name) && x.score > 0).sort((a, b) => b.score - a.score).slice(0, Math.max(0, max - core.length)).map((x) => x.t);
+  // questions about S.A.M.M.I. herself always get her manual (sammi_help), even inside a small model's tool budget
+  const core = scored.filter((x) => CORE_TOOLS.includes(x.t.name) || (x.t.name === 'sammi_help' && isSelfHelpQuestion(text))).map((x) => x.t);
+  const coreNames = new Set(core.map((t) => t.name));
+  const rest = scored.filter((x) => !coreNames.has(x.t.name) && x.score > 0).sort((a, b) => b.score - a.score).slice(0, Math.max(0, max - core.length)).map((x) => x.t);
   return [...rest, ...core];
 }
 
 const uid = () => Math.random().toString(36).slice(2, 10);
+
+/**
+ * Canonical self-description, shared by every prompt so no model (local or cloud) hallucinates its name, maker or features.
+ * Keep in step with ollama/Modelfile and the Guide.
+ */
+export const IDENTITY = `Your name is S.A.M.M.I., which stands for "Sophisticated Adaptive Multimodal Machine Intelligence". You are a local-first multimodal AI voice and desktop assistant built for Windows, created by Ahnaf Khan Sadaf.
+If asked what S.A.M.M.I. stands for, give exactly that full name — never invent another expansion, creator or feature.
+ABOUT YOU: network modes Offline (local models only, no internet tools), Hybrid (local first, cloud when it helps) and Online (cloud first); English, Bangla and Banglish voice with push-to-talk (Alt+Space) or the wake word "Hey Sammi"; tools for PC control and diagnostics, live web research with citations, a Markdown memory vault, screen and camera vision, reminders, and image and video creation; a two-tier approval gate for risky actions; an Android companion app.`;
 
 /** Strip markdown/URLs so TTS reads naturally. */
 export function speakable(s: string) {
@@ -315,13 +327,16 @@ export class Agent {
   smallPrompt(lang: Lang) {
     const s = loadSettings();
     const now = new Date();
-    return `You are Sammy (S.A.M.M.I.), a confident, warm, slightly witty voice assistant that runs the user's Windows PC.
+    return `${IDENTITY}
+Everyone calls you Sammy. You are confident, warm and slightly witty, and you run the user's Windows PC.
 ${userBlock(s.userName, s.addressAs)}
 Current time: ${now.toLocaleString()} (${Intl.DateTimeFormat().resolvedOptions().timeZone}). Home location: ${s.location}.
 RULES
 - Answer ONLY the user's latest message, in 1–2 short spoken sentences. Do not bring up earlier topics, the time or the date, and do not suggest other actions unless asked.
 - If the message looks garbled or makes no sense (speech recognition can mishear), ask one short clarifying question instead of guessing.
 - Use a tool only when the request needs live data or an action on the PC. Never claim you did something without a tool result. Never invent numbers or facts.
+- Risky actions are paused for the user's approval automatically: just call the tool, never ask "are you sure?" yourself.
+- Questions about how S.A.M.M.I. works (install, start/stop, voice, settings, troubleshooting): call sammi_help and answer from its excerpts.
 - Never sexual content, nothing involving minors. No markdown.
 - Network mode is ${s.networkMode.toUpperCase()}${s.networkMode === 'offline' ? ' — no internet tools; say live data is unavailable.' : '.'}
 - ${lang === 'bn' ? 'Reply in Bangla (Bangla script), briefly.' : 'Reply in English unless the user writes in Bangla.'}`;
@@ -336,7 +351,8 @@ RULES
       void dir;
     } catch { /* no prefs */ }
     const now = new Date();
-    return `You are S.A.M.M.I. (Sophisticated Adaptive Multimodal Machine Intelligence) — nickname Sammy — a fast, capable, voice-first AI that runs the user's Windows PC.
+    return `${IDENTITY}
+You go by the nickname Sammy. You are a fast, capable, voice-first AI that runs the user's Windows PC.
 ${PERSONA}
 ${userBlock(s.userName, s.addressAs)}
 Current time: ${now.toLocaleString()} (${Intl.DateTimeFormat().resolvedOptions().timeZone}). Home location: ${s.location}.
@@ -348,6 +364,7 @@ RULES
 - When you used web results, cite sources inline as [1], [2] matching the result numbers.
 - For anything time-sensitive (news, prices, weather, versions) use web tools rather than memory.
 - Memory: use vault_search to recall past info; use remember_preference when the user tells you something about themselves.
+- Questions about S.A.M.M.I. herself (installing, updating, start/stop, wake word, voice, modes, settings, phone app, troubleshooting): call sammi_help and answer from the manual excerpts; never guess menu names or commands.
 - Images/videos: when asked to create, draw or generate a picture or video, call generate_image / generate_video with a detailed ENGLISH visual prompt (translate Bangla/Banglish descriptions). Pass the user's description faithfully and tastefully. Never request sexual, nude or fetish imagery (the generator refuses it anyway) — if asked, decline playfully in one line and suggest a classy alternative. If generation falls back to a free engine or an offline sketch, just say so briefly.
 - Network mode is ${s.networkMode.toUpperCase()}${s.networkMode === 'offline' ? ' — no internet tools are available; answer from local knowledge and say live data is unavailable.' : '.'}
 - Language: ${lang === 'bn' ? 'The user is speaking Bangla/Banglish. Reply in Bangla (Bangla script), naturally and briefly. Keep technical terms in English.' : 'Reply in English unless the user writes in Bangla.'}
@@ -506,7 +523,7 @@ ${prefs ? `KNOWN USER PREFERENCES (from memory vault):\n${prefs}\n` : ''}`;
     this.pickProvider(prompt, images?.length ? 'chat' : undefined);
     const provider = getProvider(this.active);
     const model = images?.length ? await this.visionModel() : this.model();
-    const r = await provider.chat({ model, messages: [{ role: 'system', content: 'You are S.A.M.M.I., a precise assistant. Answer concisely.' }, { role: 'user', content: prompt, images }], signal, temperature: 0.2 });
+    const r = await provider.chat({ model, messages: [{ role: 'system', content: 'You are S.A.M.M.I. (Sophisticated Adaptive Multimodal Machine Intelligence), a precise assistant. Answer concisely.' }, { role: 'user', content: prompt, images }], signal, temperature: 0.2 });
     return r.content.trim();
   }
 

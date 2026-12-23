@@ -24,4 +24,6 @@
   Sleep 1500
   Delete "$SMPROGRAMS\Stop S.A.M.M.I..lnk"
   Delete "$DESKTOP\Stop S.A.M.M.I..lnk"
+  ; notification sender name registered by the app (see registerToastIdentity in main.ts)
+  DeleteRegKey HKCU "Software\Classes\AppUserModelId\ai.sammi.desktop"
 !macroend

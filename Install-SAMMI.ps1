@@ -4,7 +4,7 @@
   free models, .env template and desktop shortcuts. Safe to re-run.
 .PARAMETER SkipOllama   Don't install Ollama / pull models (cloud-only setup).
 .PARAMETER SkipVoice    Don't install the local speech-to-text engine.
-.PARAMETER Model        Ollama chat model to pull (default qwen2.5:3b). Try llama3.2:3b, qwen2.5:7b (8 GB+ VRAM).
+.PARAMETER Model        Ollama chat model to pull (default qwen2.5:3b, from which the custom sammi-qwen2.5:3b is created). Try llama3.2:3b, qwen2.5:7b (8 GB+ VRAM).
 .PARAMETER VisionModel  Ollama vision model to pull (default qwen2.5vl:3b). Use "" to skip.
 .PARAMETER ImageEngine  Also run Local Image Engine Setup & Auto-Calibration (portable ComfyUI + compact model, ~4 GB).
 #>
@@ -49,6 +49,11 @@ if (-not $SkipOllama) {
   if (-not (Test-Path $ollama)) { winget install --id Ollama.Ollama -e --silent --accept-package-agreements --accept-source-agreements }
   try { Invoke-RestMethod http://127.0.0.1:11434/api/version -TimeoutSec 2 | Out-Null } catch { Start-Process $ollama -ArgumentList serve -WindowStyle Hidden; Start-Sleep 4 }
   & $ollama pull $Model
+  if ($Model -eq 'qwen2.5:3b') {
+    # S.A.M.M.I.'s own model: qwen2.5:3b + her identity, tool rules and 4 GB-GPU parameters (falls back to qwen2.5:3b if absent)
+    & $ollama create sammi-qwen2.5:3b -f (Join-Path $Root 'ollama\Modelfile')
+    if ($LASTEXITCODE -eq 0) { Ok 'Created sammi-qwen2.5:3b (S.A.M.M.I. persona + 4 GB tuning)' } else { Warn 'Could not create sammi-qwen2.5:3b - S.A.M.M.I. will use qwen2.5:3b' }
+  }
   & $ollama pull nomic-embed-text
   if ($VisionModel) { & $ollama pull $VisionModel }
   Ok 'Ollama models ready'

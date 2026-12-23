@@ -1,7 +1,7 @@
 {
   "name": "sammi",
   "productName": "S.A.M.M.I.",
-  "version": "4.7.0",
+  "version": "4.8.0",
   "description": "S.A.M.M.I. - Sophisticated Adaptive Multimodal Machine Intelligence. Local-first Windows desktop AI assistant.",
   "main": "dist/main/main.js",
   "private": true,
@@ -55,6 +55,7 @@
       "dist/renderer/**",
       "!**/*.map",
       "assets/**",
+      "README.md",
       "package.json"
     ],
     "asarUnpack": [
@@ -70,6 +71,13 @@
         ]
       },
       {
+        "from": "ollama",
+        "to": "ollama",
+        "filter": [
+          "Modelfile"
+        ]
+      },
+      {
         "from": "scripts",
         "to": "scripts",
         "filter": [
@@ -81,7 +89,8 @@
         "from": "../Guide",
         "to": "Guide",
         "filter": [
-          "*.pdf"
+          "*.pdf",
+          "*.md"
         ]
       }
     ],

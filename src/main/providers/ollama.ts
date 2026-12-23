@@ -1,5 +1,5 @@
 import { Provider, ChatOptions, ChatResult, ToolsUnsupportedError, splitDataUrl, readLines, ToolCall } from './types';
-import { loadSettings } from '../config';
+import { loadSettings, ollamaFallbackModel } from '../config';
 import { ollamaPolicy, contextTier } from '../thermal';
 
 const base = () => loadSettings().ollamaUrl.replace(/\/$/, '');
@@ -12,11 +12,23 @@ let cpuOnly: () => boolean = () => false;
 export function setOllamaCpuOnly(f: () => boolean) { cpuOnly = f; }
 const gpuOpt = () => (cpuOnly() ? { num_gpu: 0 } : {});
 
+/**
+ * Custom "sammi-…" models fall back to their stock base model when they are not installed (fresh install before
+ * `ollama create`, or the user removed it). Remembered so the 404 is paid once per session, not per request.
+ */
+const missingCustom = new Set<string>();
+export function effectiveModel(model: string): string {
+  const stock = ollamaFallbackModel(model);
+  return stock && missingCustom.has(model) ? stock : model;
+}
+export function resetModelFallback() { missingCustom.clear(); }
+
 export interface LoadedModel { name: string; sizeMB: number; vramMB: number; expiresAt: string }
 
 export const ollama: Provider & {
   embed(texts: string[], model: string): Promise<number[][] | null>;
   warm(model: string): Promise<{ ok: boolean; ms: number }>;
+  modelSizes(): Promise<Record<string, number>>;
   loaded(): Promise<LoadedModel[]>;
   unloadAll(): Promise<string[]>;
   unload(name: string): Promise<boolean>;
@@ -35,14 +47,26 @@ export const ollama: Provider & {
     } catch { return []; }
   },
 
+  /** On-disk size of each installed model in bytes (used to check that a pre-load fits in free RAM). */
+  async modelSizes(): Promise<Record<string, number>> {
+    try {
+      const r = await fetch(base() + '/api/tags', { signal: AbortSignal.timeout(3000) });
+      const j: any = await r.json();
+      return Object.fromEntries((j.models ?? []).map((m: any) => [m.name as string, Number(m.size) || 0]));
+    } catch { return {}; }
+  },
+
   /** Load the model into (V)RAM ahead of the first question so the first reply is instant. */
   async warm(model: string) {
     const t0 = Date.now();
+    model = effectiveModel(model);
     const p = policy();
     const ctx = contextTier(p.numCtx, 9000, stickyCtx.get(model)); // typical tool-calling prompt size
     stickyCtx.set(model, ctx);
     const r = await fetch(base() + '/api/chat', { method: 'POST', body: JSON.stringify({ model, messages: [], keep_alive: p.keepAlive, options: { num_ctx: ctx, ...gpuOpt() } }), signal: AbortSignal.timeout(300000) });
     await r.text();
+    const stock = ollamaFallbackModel(model);
+    if (r.status === 404 && stock) { missingCustom.add(model); return this.warm(stock).then((w) => ({ ...w, ms: Date.now() - t0 })); }
     return { ok: r.ok, ms: Date.now() - t0 };
   },
 
@@ -81,6 +105,7 @@ export const ollama: Provider & {
   },
 
   async chat(o: ChatOptions): Promise<ChatResult> {
+    if (effectiveModel(o.model) !== o.model) o = { ...o, model: effectiveModel(o.model) };
     const messages = o.messages.map((m) => {
       const out: any = { role: m.role, content: m.content ?? '' };
       if (m.images?.length) out.images = m.images.map((u) => splitDataUrl(u).data);
@@ -98,6 +123,8 @@ export const ollama: Provider & {
     if (!r.ok) {
       const t = await r.text();
       if (/does not support tools/i.test(t)) throw new ToolsUnsupportedError(t);
+      const stock = ollamaFallbackModel(o.model);
+      if (r.status === 404 && stock) { missingCustom.add(o.model); console.warn(`[ollama] ${o.model} is not installed — using ${stock} (create it with: ollama create ${o.model} -f ollama/Modelfile)`); return this.chat({ ...o, model: stock }); }
       if (r.status === 404) throw new Error(`Ollama model "${o.model}" is not installed. Run: ollama pull ${o.model}`);
       throw new Error(`Ollama error ${r.status}: ${t.slice(0, 300)}`);
     }

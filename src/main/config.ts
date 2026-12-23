@@ -53,6 +53,8 @@ export interface Settings {
   media: MediaSettings;
   remote: RemoteSettings;
   firstRunDone: boolean;
+  /** One-time switch from plain qwen2.5:3b to the custom sammi-qwen2.5:3b model once it is installed (never repeated, so a manual choice sticks). */
+  sammiModelAdopted: boolean;
 }
 
 export interface LlamaCppSettings {
@@ -139,9 +141,21 @@ export interface MediaSettings {
   installEngine: 'comfyui' | 'forge';
 }
 
+/**
+ * S.A.M.M.I.'s own local model: qwen2.5:3b with her identity, tool rules and 4 GB-GPU parameters baked in
+ * (ollama/Modelfile; `ollama create sammi-qwen2.5:3b -f ollama/Modelfile`). The ":3b" tag keeps the small-model prompt.
+ */
+export const SAMMI_LOCAL_MODEL = 'sammi-qwen2.5:3b';
+export const SAMMI_LOCAL_BASE = 'qwen2.5:3b';
+/** Stock model behind a custom "sammi-…" model ("sammi-qwen2.5:3b" → "qwen2.5:3b"), or null for any other name. */
+export function ollamaFallbackModel(name: string): string | null {
+  const m = /^sammi-(.+)$/i.exec(name || '');
+  return m ? m[1] : null;
+}
+
 export const DEFAULT_SETTINGS: Settings = {
   provider: 'ollama',
-  models: { ollama: 'qwen2.5:3b', gemini: 'gemini-2.5-flash', openai: 'gpt-4o-mini', anthropic: 'claude-opus-5-5', llamacpp: '' },
+  models: { ollama: SAMMI_LOCAL_MODEL, gemini: 'gemini-2.5-flash', openai: 'gpt-4o-mini', anthropic: 'claude-opus-5-5', llamacpp: '' },
   visionModels: { ollama: 'qwen2.5vl:3b', gemini: 'gemini-2.5-flash', openai: 'gpt-4o-mini', anthropic: 'claude-opus-5-5', llamacpp: '' },
   embedModel: 'nomic-embed-text',
   sttProvider: 'local',
@@ -188,6 +202,7 @@ export const DEFAULT_SETTINGS: Settings = {
   },
   remote: { enabled: false, port: 47825, key: '', allowApprovals: true, tls: true, allowPlain: false, devices: [] },
   firstRunDone: false,
+  sammiModelAdopted: false,
   safeApps: ['notepad', 'calc', 'calculator', 'explorer', 'chrome', 'msedge', 'edge', 'firefox', 'code', 'vscode', 'spotify', 'paint', 'mspaint', 'terminal', 'wt', 'cmd', 'powershell', 'taskmgr', 'settings', 'snippingtool', 'obsidian', 'discord', 'slack', 'teams', 'word', 'excel', 'powerpoint', 'outlook', 'vlc', 'steam'],
 };
 

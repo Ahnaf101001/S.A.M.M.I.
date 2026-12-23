@@ -255,7 +255,7 @@ async function standaloneAsk(text) {
   try {
     if (isImg) { await standaloneImage(text.replace(/^(please\s+)?(create|generate|make|draw|paint|design)\s+(me\s+)?(an?\s+)?(image|picture|photo|drawing)?\s*(of\s+)?/i, '') || text, '1:1'); return; }
     const model = pref.get('aiModel') || (prov === 'gemini' ? 'gemini-2.5-flash' : 'gpt-4o-mini');
-    const sys = "You are S.A.M.M.I. — nickname Sammy — the user's AI, here on their phone.\n" + PERSONA + "\n" + userBlock() + "\n" + memoryBlock() + "\n- Answer in 1-4 short sentences; you are often spoken aloud. If the user writes Bangla or Banglish, answer in Bangla. Never end with an offer of more help.";
+    const sys = "Your name is S.A.M.M.I., which stands for \"Sophisticated Adaptive Multimodal Machine Intelligence\". You are a local-first multimodal AI voice and desktop assistant built for Windows; nickname Sammy. Here you are the user's AI on their phone. If asked what S.A.M.M.I. stands for, give exactly that full name.\n" + PERSONA + "\n" + userBlock() + "\n" + memoryBlock() + "\n- Answer in 1-4 short sentences; you are often spoken aloud. If the user writes Bangla or Banglish, answer in Bangla. Never end with an offer of more help.";
     history.push({ role: 'user', content: text });
     let reply = '';
     if (prov === 'gemini') {

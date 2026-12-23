@@ -66,7 +66,11 @@ try { $port = [int]((Get-Content (Join-Path $Root 'config\settings.json') -Raw |
 if (-not $Force) {
   $tokFile = Join-Path $Run 'control.token'
   $healthy = $false
-  try { Invoke-RestMethod "http://127.0.0.1:$port/health" -TimeoutSec 2 | Out-Null; $healthy = $true } catch {}
+  # Up to 3 tries: a single slow disk write in the app (seconds after start-up on a slow drive) must not turn a graceful
+  # shutdown into a forced one.
+  foreach ($try in 1..3) {
+    try { Invoke-RestMethod "http://127.0.0.1:$port/health" -TimeoutSec 3 | Out-Null; $healthy = $true; break } catch { Start-Sleep -Milliseconds 300 }
+  }
   if ($healthy -and (Test-Path $tokFile)) {
     try {
       Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$port/shutdown" -Headers @{ 'x-sammi-token' = (Get-Content $tokFile -Raw).Trim() } -TimeoutSec 3 | Out-Null

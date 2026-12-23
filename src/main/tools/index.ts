@@ -7,9 +7,10 @@ import { webTools } from './web';
 import { productivityTools } from './productivity';
 import { visionTools } from './vision';
 import { mediaTools } from './media';
+import { withMultilingualExamples } from './multilingual';
 
 export function createRegistry() {
-  return new ToolRegistry().registerAll([...osTools, ...hardwareTools, ...memoryTools, ...developerTools, ...webTools, ...productivityTools, ...visionTools, ...mediaTools]);
+  return new ToolRegistry().registerAll(withMultilingualExamples([...osTools, ...hardwareTools, ...memoryTools, ...developerTools, ...webTools, ...productivityTools, ...visionTools, ...mediaTools]));
 }
 
 export { ToolRegistry };
