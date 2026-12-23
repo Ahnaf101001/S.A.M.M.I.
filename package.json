@@ -2,7 +2,7 @@
   "name": "sammi",
   "productName": "S.A.M.M.I.",
   "version": "4.7.0",
-  "description": "S.A.M.M.I. - Smart Autonomous Multimodal Machine Intelligence. Local-first Windows desktop AI assistant.",
+  "description": "S.A.M.M.I. - Sophisticated Adaptive Multimodal Machine Intelligence. Local-first Windows desktop AI assistant.",
   "main": "dist/main/main.js",
   "private": true,
   "license": "MIT",
@@ -43,7 +43,7 @@
     "appId": "ai.sammi.desktop",
     "productName": "SAMMI",
     "executableName": "SAMMI",
-    "copyright": "S.A.M.M.I. - Smart Autonomous Multimodal Machine Intelligence",
+    "copyright": "S.A.M.M.I. - Sophisticated Adaptive Multimodal Machine Intelligence",
     "directories": {
       "output": "../Installer",
       "buildResources": "build"

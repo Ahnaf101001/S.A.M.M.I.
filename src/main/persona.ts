@@ -61,7 +61,7 @@ const EN_CALL = [
   "Yes, you?",
 ];
 const EN_WHO = [
-  "I'm S.A.M.M.I. — Sammy to you. I run this PC, dig up answers, make pictures, and keep you out of trouble. Mostly.",
+  "I'm S.A.M.M.I. — Sophisticated Adaptive Multimodal Machine Intelligence, but Sammy to you. I run this PC, dig up answers, make pictures, and keep you out of trouble. Mostly.",
   "Sammy. Your PC's brain, your research desk and your favourite bad influence — the helpful kind.",
 ];
 const BN_NICK = [
@@ -70,7 +70,7 @@ const BN_NICK = [
   'হ্যাঁ, আমিই স্যামি। ডাকলে, আর আমি হাজির।',
 ];
 const BN_CALL = ['এই তো আমি। বলো?', 'হুম? শুনছি।', 'হাজির। কী লাগবে?'];
-const BN_WHO = ['আমি S.A.M.M.I. — তোমার স্যামি। পিসি চালাই, উত্তর খুঁজে দিই, ছবি বানাই, আর তোমাকে ঝামেলা থেকে দূরে রাখি।'];
+const BN_WHO = ['আমি S.A.M.M.I. — Sophisticated Adaptive Multimodal Machine Intelligence, তবে তোমার স্যামি। পিসি চালাই, উত্তর খুঁজে দিই, ছবি বানাই, আর তোমাকে ঝামেলা থেকে দূরে রাখি।'];
 
 const NICK_PATTERNS = [
   // "you're sammy", "you are sammi", "your name is sami", "i'll call you sammy", "can i call you sammy?", "is your name sammy"

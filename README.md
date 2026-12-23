@@ -1,6 +1,6 @@
 # S.A.M.M.I.
 
-**Smart Autonomous Multimodal Machine Intelligence** — "Sammy" — a voice-first AI assistant for Windows (Electron + TypeScript) with a companion Android app.
+**Sophisticated Adaptive Multimodal Machine Intelligence** — "Sammy" — a voice-first AI assistant for Windows (Electron + TypeScript) with a companion Android app.
 
 - Talks and listens in English, বাংলা and Banglish (local Whisper STT; Kokoro / Microsoft neural / OpenAI / ElevenLabs voices)
 - 42 tools: PC control and diagnostics, live web research with citations, Markdown memory vault, screen & camera vision, reminders, image & video creation (ComfyUI / A1111 / FFmpeg offline, or cloud APIs)

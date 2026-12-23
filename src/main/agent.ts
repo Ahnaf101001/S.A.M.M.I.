@@ -336,7 +336,7 @@ RULES
       void dir;
     } catch { /* no prefs */ }
     const now = new Date();
-    return `You are S.A.M.M.I. (Smart Autonomous Multimodal Machine Intelligence) — nickname Sammy — a fast, capable, voice-first AI that runs the user's Windows PC.
+    return `You are S.A.M.M.I. (Sophisticated Adaptive Multimodal Machine Intelligence) — nickname Sammy — a fast, capable, voice-first AI that runs the user's Windows PC.
 ${PERSONA}
 ${userBlock(s.userName, s.addressAs)}
 Current time: ${now.toLocaleString()} (${Intl.DateTimeFormat().resolvedOptions().timeZone}). Home location: ${s.location}.

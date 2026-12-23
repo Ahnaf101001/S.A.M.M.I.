@@ -105,11 +105,11 @@ async function toPdf(name) {
   const mdPath = path.join(GUIDE, name + '.md');
   let md = fs.readFileSync(mdPath, 'utf8');
   const title = (md.match(/^#\s+(.+)$/m) || [, name])[1].replace(/^S\.A\.M\.M\.I\.\s*[—-]\s*/, '');
-  md = md.replace(/^#\s+.+\n+\*\*Smart Autonomous[^\n]*\n/, ''); // title goes on the cover
+  md = md.replace(/^#\s+.+\n+\*\*Sophisticated Adaptive[^\n]*\n/, ''); // title goes on the cover
   const body = marked.parse(md, { gfm: true });
   const html = `<!DOCTYPE html><html><head><meta charset="utf-8"><style>${CSS}</style></head><body>
     <section class="cover"><div class="logo"></div><div class="brand">S.A.M.M.I.</div><h1>${title}</h1>
-      <div class="sub">Smart Autonomous Multimodal Machine Intelligence</div>
+      <div class="sub">Sophisticated Adaptive Multimodal Machine Intelligence</div>
       <img src="images/hud-overview.png">
       <div class="meta">Version 1.0 · ${new Date().toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' })} · H:\\S.A.M.M.I\\S.A.M.M.I</div></section>
     ${body}</body></html>`;

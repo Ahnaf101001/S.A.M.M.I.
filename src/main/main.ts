@@ -639,7 +639,7 @@ function createWindow() {
     width, height, x: wa.x + Math.round((wa.width - width) / 2), y: wa.y + Math.round((wa.height - height) / 2),
     // Opaque obsidian window: nothing on the desktop bleeds through, and the compositor skips per-pixel alpha blending.
     frame: false, transparent: false, resizable: true, hasShadow: true, show: false, backgroundColor: '#030812',
-    title: 'S.A.M.M.I.', icon: iconPath(), alwaysOnTop: !CAPTURE_MODE, skipTaskbar: false, minWidth: 900, minHeight: 600,
+    title: 'S.A.M.M.I. — Sophisticated Adaptive Multimodal Machine Intelligence', icon: iconPath(), alwaysOnTop: !CAPTURE_MODE, skipTaskbar: false, minWidth: 900, minHeight: 600,
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, backgroundThrottling: false, sandbox: true },
   });
   win.setAlwaysOnTop(!CAPTURE_MODE, 'floating');
@@ -681,7 +681,7 @@ function registerHotkeys() {
 function createTray() {
   const img = nativeImage.createFromPath(iconPath('tray.png'));
   tray = new Tray(img.isEmpty() ? nativeImage.createFromPath(iconPath()) : img);
-  tray.setToolTip('S.A.M.M.I. — Alt+Space to summon');
+  tray.setToolTip('S.A.M.M.I. — Sophisticated Adaptive Multimodal Machine Intelligence · Alt+Space to summon');
   const menu = Menu.buildFromTemplate([
     { label: 'Show / Hide HUD   (Alt+Space)', click: () => toggleWindow() },
     { label: 'Talk now   (Alt+Shift+S)', click: () => { toggleWindow(true); emit({ type: 'listen', payload: 'toggle' }); } },
